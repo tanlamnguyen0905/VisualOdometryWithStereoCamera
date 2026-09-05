@@ -26,12 +26,12 @@ Legend: `- [ ]` todo · `- [x]` done
 | 0.5 | M | `main.py:1` canonical entry (empty `main` removed / shim documented `REQUIREMENTS.md:127` IR-5) | I | `main.py` |
 | 0.6 | M | Import smoke `import stereo_vo; import semantic; import evaluation` w/o cycle (NFR-3) | T | `python -c "..."` |
 
-- [x] 0.1 docs v0.2.0 exist (PROJECT_DEFINITION 300+, REQUIREMENTS 240+, EVALUATION 340+ lines + DELTA)
-- [x] 0.2 `.gitignore` (needs `data/masks/` add — see 0.2)
-- [ ] 0.3 verify `data/` ignored
-- [ ] 0.4 create/update `requirements.txt` with `ultralytics`, `open3d`, `superpoint`/`kornia`
-- [ ] 0.5 implement `main.py` CLI (0 B now)
-- [ ] 0.6 smoke test
+- [x] 0.1 docs v0.2.0 exist (PROJECT_DEFINITION 289, REQUIREMENTS 151, EVALUATION 274 lines + DELTA 96)
+- [x] 0.2 `.gitignore:1` covers `data/masks/`, `datasets/`, `experiments/*/`, `.venv/` (verified `git check-ignore -v data/sequences/00/image_0/000000.png` → `.gitignore:11:data/`)
+- [x] 0.3 `data/` not committed — `git ls-files --others --ignored` shows `data/sequences/...` ignored; `git check-ignore -v data/sequences/00/image_0/000000.png` → ok
+- [x] 0.4 `requirements.txt:1` pins `torch==2.7.1+cu118`, `opencv-python==5.0.0.93`, `numpy==2.5.1`, `ultralytics==8.4.104`, `PyYAML==6.0.3`, `matplotlib`, `scipy`, `pytest==9.1.1` (+ notes for `open3d`, `kornia`)
+- [x] 0.5 `main.py:1` canonical CLI per `REQUIREMENTS.md:127` IR-1 — `python main.py --help` ok; `python main.py --seq data --dry-run` validates kitti_root 4541 frames, `kitti_sequence` path, `calib P0/P1` check
+- [x] 0.6 smoke `python -c "import stereo_vo; import semantic; import semantic_vo; import evaluation"` → ok (exit 0, 4/4 imports)
 
 ---
 

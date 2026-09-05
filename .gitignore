@@ -1,13 +1,33 @@
 # Python
 __pycache__/
 *.py[cod]
+*.so
+.env
+.venv/
+venv/
+*.log
 
-# Dataset
+# Dataset — images are large, keep local only (REQUIREMENTS.md:DR-5)
 data/
 datasets/
+data/masks/
+datasets/masks/
 
-# Model
+# Experiments — per-run artifacts (EVALUATION_PLAN.md:241 §11)
+experiments/*/
+!experiments/.gitkeep
+!experiments/README.md
+
+# Model / weights
 checkpoints/
 weights/
 *.pth
 *.pt
+*.onnx
+*.engine
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
