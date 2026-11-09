@@ -1,6 +1,6 @@
 # Requirements — Semantic-Aware Robust Stereo Visual Odometry
-# Source: docs/REQUIREMENTS.md:94 §4 (v0.2.0) + docs/PROJECT_DEFINITION.md:90 §6.1
-# Python 3.10+  |  CUDA optional (torch cu118) — see NFR-2, REQUIREMENTS.md:FR-13
+# Source: docs/PROJECT_DEFINITION.md §3.2 & §5 (v0.2.0)
+# Python 3.10+  |  CUDA optional (torch cu118) — see NFR-2, FR-13
 # Install: pip install -r requirements.txt
 # Update versions with: pip freeze | grep -E "torch|opencv|numpy|scipy|ultralytics|pyyaml"
 
@@ -25,7 +25,7 @@ ultralytics-thop==2.0.20
 # kornia>=0.7.0
 # superpoint via torch.hub or kornia.feature.SuperPoint — no pip pin yet
 
-# --- Visualization / Logging (FR-27, EVALUATION_PLAN.md:133) ---
+# --- Visualization / Logging (FR-27, docs/PROJECT_DEFINITION.md §6.7) ---
 matplotlib==3.11.1
 # open3d>=0.17.0  # also for 3D trajectory.html when available
 

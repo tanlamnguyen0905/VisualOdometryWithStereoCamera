@@ -1,0 +1,140 @@
+# Task Roadmap & Implementation Checklist — Semantic-Aware Robust Stereo Visual Odometry
+
+> **Companion docs:** [`PROJECT_DEFINITION.md`](./PROJECT_DEFINITION.md) (master specification, `FR-1..FR-31`, `NFR-1..7`, `IR-1..6`, and evaluation plan `§6`) · [`THEORY_NOTE.md`](./THEORY_NOTE.md) (mathematical derivations)  
+> **Version:** 0.2.0 · **Maintainer:** Nguyen Lam Tan  
+> **Conventions:** Priority `M` = Must (Minimum), `S` = Should (Target), `C` = Could (Stretch). Legend: `- [x]` done · `- [ ]` todo.
+
+---
+
+## 1. 16-Week Timeline & Milestones
+
+| Week | Focus Area | Deliverable / Target Module | Spec / Gate Link | Status |
+|---|---|---|---|---|
+| **1** | Problem definition, `O1–O10`, `RQ1–RQ7` (systematic outlier framing) | [`PROJECT_DEFINITION.md §1–§2`](./PROJECT_DEFINITION.md) | — | `[x]` Done |
+| **2** | Stereo geometry, PnP, RANSAC, BA & robust loss limits | [`THEORY_NOTE.md §1–§7`](./THEORY_NOTE.md) | — | `[x]` Done |
+| **3** | Literature review: Dynamic/Semantic VO (`DS-SLAM`, `DynaSLAM`, `ORB-SLAM3`) | Related-work matrix & baseline selection | `PROJECT_DEFINITION.md §6.1` | `[ ]` Todo |
+| **4** | Dataset loader (`KITTI 00–10`, focus `09–10`) & evaluation pipeline | `main.py` loader + `evaluation/{ate,rpe}.py` | `FR-1..FR-3, FR-22..FR-25, G2` | `[ ]` Todo |
+| **5** | Feature extraction (`SuperPoint`/`ORB`) + saliency sampler `ρ(x,y)` | `stereo_vo/{feature_extraction,saliency}.py` | `FR-4, FR-5` (#4) | `[ ]` Todo |
+| **6** | Stereo matching, triangulation `Z=fB/d` & depth prior hook | `stereo_vo/{stereo_matching,triangulation}.py` + `depth_prior.py` | `FR-6, FR-7, FR-18` (#5) | `[ ]` Todo |
+| **7** | Temporal matching & protected 5-point RANSAC pose estimation | `stereo_vo/{temporal_matching,pose_estimation}.py` | `FR-8, FR-9, FR-20` | `[ ]` Todo |
+| **8** | Geometric baseline (`M1`) end-to-end evaluation | `configs/baseline.yaml` → `poses_pred.txt` | `G1` | `[ ]` Todo |
+| **9** | Real-time segmentation (`YOLOv8-Seg`/`Fast-SCNN`), mask & confidence skip | `semantic/{segmentation,dynamic_mask}.py` | `FR-10..FR-13, NFR-2` | `[ ]` Todo |
+| **10** | 3-frame temporal consistency check + selective hard filter (`M2`) | `semantic/temporal_filter.py` + `semantic_vo/hard_filter.py` | `FR-14, FR-15, G1` (#1) | `[ ]` Todo |
+| **11** | Adaptive soft-weighting `W` (`M2b`) + Hybrid BA objective `E` | `semantic_vo/soft_weighting.py` + `pose_estimation.py` | `FR-16, FR-21` (#2) | `[ ]` Todo |
+| **12** | Per-object 6-DoF ICP motion compensation (`M3`, stretch/breakthrough) | `semantic_vo/motion_compensation.py` | `FR-17` (#3 ⭐) | `[ ]` Todo |
+| **13** | Full system integration (`M1, M2-mask, M2, M2b, M3`) on KITTI `09–10` | `experiments/*` + `scripts/run_baselines.sh` | `G3, G5` | `[ ]` Todo |
+| **14** | Mandatory ablations (`A1–A8`), Hessian/inlier diagnostics & Pareto plots | `evaluation/{diagnostics,trajectory_visualization}.py` | `FR-26, FR-27, G4` | `[ ]` Todo |
+| **15** | Latency/confidence-skip verification & 3-seed reproducibility pass | `metrics.json` (`mean ± std`), `run.log` | `FR-31, NFR-1..NFR-7` | `[ ]` Todo |
+| **16** | Final report, slides & demo (ICRA / IROS / IEEE T-RO framing) | Final submission (`D10`) | All gates `G1–G5` | `[ ]` Todo |
+
+---
+
+## 2. Implementation Checklist by Phase (`FR-1..FR-31`)
+
+> Full acceptance criteria and module signatures are specified in [`PROJECT_DEFINITION.md §4.2 & §5`](./PROJECT_DEFINITION.md).
+
+### Phase 0 — Project Setup, Hygiene & Documentation
+- [x] **0.1 (`M`):** Consolidate `docs/` into 3 non-overlapping documents: [`PROJECT_DEFINITION.md`](./PROJECT_DEFINITION.md), [`THEORY_NOTE.md`](./THEORY_NOTE.md), and [`TASK.md`](./TASK.md).
+- [x] **0.2 (`M`, `DR-5`):** `.gitignore` covers `__pycache__/`, `data/`, `datasets/`, `data/masks/`, `checkpoints/`, `weights/`, `*.pth`, `experiments/*/`.
+- [x] **0.3 (`M`, `DR-5`):** Verify `data/sequences/` (`00..21` and `00.txt..10.txt`) is gitignored and not tracked (`git status --ignored`).
+- [x] **0.4 (`M`):** Pin dependencies in [`requirements.txt`](../requirements.txt) (`torch`, `torchvision`, `ultralytics`, `opencv-python`, `numpy`, `scipy`, `matplotlib`, `PyYAML`, `pytest`, plus notes for `open3d` & `kornia`).
+- [x] **0.5 (`M`, `IR-1, IR-5`):** Canonical CLI [`main.py`](../main.py) validates sequence layout (`data/sequences/<seq>` and `<seq>.txt`), `calib.txt` (`P0/P1`), and `--dry-run`.
+- [x] **0.6 (`M`, `NFR-3`):** Import smoke test passes (`python -c "import stereo_vo; import semantic; import semantic_vo; import evaluation"`).
+- [x] **0.7 (`S`):** Write root [`README.md`](../README.md) with overview, documentation map, and quick-start commands.
+- [ ] **0.8 (`M`, `NFR-5`):** Enforce `Args/Returns` docstrings across all implemented modules and document `∂e/∂v_obj` Jacobian block.
+
+### Phase 1 — Data Ingestion & Calibration (`FR-1..FR-3`, `DR-1..DR-7`)
+- [ ] **1.1 (`M`, `FR-1`):** Implement stereo sequence loader (`image_0/*.png`, `image_1/*.png`) ordered by `times.txt`.
+- [ ] **1.2 (`M`, `FR-2`):** Implement `calib.txt` parser exposing `K, f, cx, cy, B` (`B = (P0[0,3]-P1[0,3])/f ≈ 0.537 m`).
+- [ ] **1.3 (`M`, `FR-3`):** Implement ground-truth pose parser (`data/sequences/<seq>.txt` → `N` `4×4` `SE(3)` matrices, `T_0 = I`).
+- [ ] **1.4 (`M`):** Add fail-fast length assertion `len(image_0) == len(image_1) == len(poses) == len(times)` and unit tests in `tests/test_data.py`.
+
+### Phase 2 — Stereo VO Baseline, Saliency & Protected Init (`FR-4..FR-9`)
+- [ ] **2.1 (`M`, `FR-4`):** Implement `stereo_vo/feature_extraction.py` supporting `SuperPoint` (primary) and `ORB`/`SIFT` fallback via YAML config.
+- [ ] **2.2 (`M`, `FR-5`):** Create `stereo_vo/saliency.py` implementing `ρ(x,y) = α(1 - P_dyn) + β‖∇I‖` weighted NMS (`≥30%` static spatial variance gain on highway).
+- [ ] **2.3 (`M`, `FR-6`):** Implement `stereo_vo/stereo_matching.py` (masked/saliency-aware left↔right matching, epipolar/disparity check, ratio `0.75`).
+- [ ] **2.4 (`M`, `FR-7`):** Implement `stereo_vo/triangulation.py` (`Z = fB/d`, range filter `0 < Z ≤ 80 m`, `d ≥ 1 px`, and hook for depth prior `FR-18`).
+- [ ] **2.5 (`M`, `FR-8`):** Implement `stereo_vo/temporal_matching.py` (`left(t)↔left(t+1)` matching with `P_dyn`-averaged velocity gate).
+- [ ] **2.6 (`M`, `FR-9`):** Implement `stereo_vo/pose_estimation.py` with protected 5-point RANSAC init on `{Road, Building, Pole}` and `solvePnPRansac`.
+- [ ] **2.7 (`S`):** Add unit tests in `tests/test_stereo_vo.py`.
+
+### Phase 3 — Real-Time Semantic Segmentation & Mask (`FR-10..FR-13`)
+- [ ] **3.1 (`M`, `FR-10`):** Implement `semantic/segmentation.py` loading pretrained **YOLOv8-Seg** or **Fast-SCNN** (`H×W` uint8 label + float32 confidence `c ∈ [0,1]`).
+- [ ] **3.2 (`M`, `FR-11`):** Implement `semantic/dynamic_mask.py` producing `M(x,y) ∈ {0,1}`, `C(x,y)`, and `P_dyn(x,y)` for `D = {person, car, truck, bus, motorcycle, bicycle}`.
+- [ ] **3.3 (`S`, `FR-12`):** Add `--offline` precomputation mode saving cached masks to `data/masks/`.
+- [ ] **3.4 (`M`, `FR-13, NFR-2, NFR-7`):** Implement `INTER_NEAREST` size assertion and confidence/latency frame-skip guard (`c < τ_conf` or `t_seg > 40 ms` → geometric fallback, log `semantic_skipped=True`).
+- [ ] **3.5 (`S`):** Add unit tests in `tests/test_semantic.py`.
+
+### Phase 4 — Selective Semantic Stage & Hybrid BA (`FR-14..FR-21`, Order: `1 → 2 → 4 → 5 → 3`)
+- [ ] **4.1 (`M`, `FR-14` — Direction #1):** Create `semantic/temporal_filter.py` computing 3-frame reprojection residual `e_reproj` over `t-2..t` (`> τ_motion` → *Moving*, else *Static*; keeps parked cars 100%).
+- [ ] **4.2 (`M`, `FR-15`):** Implement `semantic_vo/hard_filter.py` supporting selective mode (`M==1 && is_moving`, `M2`) and blind mode (`M==1`, `M2-mask`) with dilation `r`.
+- [ ] **4.3 (`S`, `FR-16` — Direction #2):** Implement `semantic_vo/soft_weighting.py` building diagonal `W` (`sigmoid` or class LUT) for weighted BA (`M2b`).
+- [ ] **4.4 (`C`, `FR-18` — Direction #5):** Create `semantic_vo/depth_prior.py` adding object-size regulariser `λ‖Depth - D_sem‖²` (`car≈1.8m, person≈1.7m`).
+- [ ] **4.5 (`C`, `FR-17` — Direction #3 ⭐):** Create `semantic_vo/motion_compensation.py` estimating per-instance 6-DoF `T_obj` via ICP (`Car/Truck/Bus` only) and warping `X_comp = T_obj⁻¹ · X_dyn`.
+- [ ] **4.6 (`M`, `FR-19..FR-21, CR-6`):** Integrate full Hybrid BA objective `E` (`PROJECT_DEFINITION.md §4.4`) inside `stereo_vo/pose_estimation.py` with Huber/Tukey loss and backward-compatible fallbacks.
+- [ ] **4.7 (`S`):** Add unit & integration tests in `tests/test_semantic_vo.py`.
+
+### Phase 5 — Evaluation, Diagnostics & Orchestration (`FR-22..FR-31`, `IR-1..IR-6`)
+- [ ] **5.1 (`M`, `FR-22, FR-23`):** Implement `evaluation/ate.py` (`SE(3)` / `Sim(3)` Umeyama alignment, validated against `evo_ape` within `±1%`).
+- [ ] **5.2 (`M`, `FR-24`):** Implement `evaluation/rpe.py` (unaligned KITTI `t_err [%]` and `r_err [deg/100m]` over `100..800 m` segments).
+- [ ] **5.3 (`M`, `FR-25`):** Log per-frame runtime breakdown (`t_feat, t_seg, t_match, t_tri, t_pose, t_ba, t_total, FPS`) and `skip_ratio`.
+- [ ] **5.4 (`S`, `FR-26`):** Create `evaluation/diagnostics.py` computing `inlier_gain, hessian_cond, scale_drift, mask_ratio, moving_ratio, parked_kept, failure_rate`.
+- [ ] **5.5 (`S`, `FR-27`):** Create `evaluation/trajectory_visualization.py` and `scripts/plot_pareto.py` (`trajectory.png`, `error_curve.png`, `tradeoff.png`, `hessian.png`).
+- [ ] **5.6 (`M`, `FR-28, FR-29`):** Create 5 core YAML configs in `configs/`: `baseline.yaml` (`M1`), `hard_temporal.yaml` (`M2`), `mask_only.yaml` (`M2-mask`), `soft_weight.yaml` (`M2b`), `motion_comp.yaml` (`M3`).
+- [ ] **5.7 (`M`, `IR-6`):** Create `scripts/run_baselines.sh` to automate `M1 / M2-mask / M2 / M2b / M3` runs.
+- [ ] **5.8 (`S`):** Add tests in `tests/test_evaluation.py` and `tests/test_configs.py`.
+
+---
+
+## 3. Experiments, Ablations (`A1–A8`) & Acceptance Gates (`G1–G5`)
+
+> Detailed definitions in [`PROJECT_DEFINITION.md §6`](./PROJECT_DEFINITION.md).
+
+### Acceptance Gates (`G1–G5`)
+- [ ] **G1 (Minimum — Runs):** `M1` (`baseline.yaml`) and selective `M2` (`hard_temporal.yaml`) complete on KITTI sequence producing valid `poses_pred.txt` with parked cars retained.
+- [ ] **G2 (Minimum — Metrics):** `evaluation/{ate,rpe,diagnostics}.py` output valid metrics (no NaN), match `evo_ape ±1%`, and compute `hessian_cond`.
+- [ ] **G3 (Target — Comparison):** Table 1 (`PROJECT_DEFINITION.md §6.5`) filled on **KITTI `09` or `10`** + control (`00/02`) comparing `M1, M2-mask, M2, M2b` + `tradeoff.png`.
+- [ ] **G4 (Target/Stretch — Analysis):** `≥1` core ablation (`A1/A2/A3`) + saliency (`A6`) or depth prior (`A7`) + qualitative failure/mask overlays completed.
+- [ ] **G5 (Stretch — Breakthrough):** `M3` (or `M2b`) achieves `inlier_gain > 20%` and `r_err` reduction `≥ 15%` (or improved `hessian_cond`) vs `M2-mask` across 3 seeds (`mean ± std`).
+
+### Mandatory Ablations (`A1–A8`)
+- [ ] **A1 (`M`):** Class set `D = {car}` vs `{car,person}` vs 6-class + protected `{road,building,pole}` (`RQ2`).
+- [ ] **A2 (`M`):** Mask dilation radius `r = 0, 1, 2` px (`RQ2`).
+- [ ] **A3 (`M`):** Thresholds `τ_motion = 1.5, 3.0, 5.0` px & `τ_conf = 0.2, 0.5` (`RQ2, RQ5`).
+- [ ] **A4 (`S`):** Soft-weighting `α = 0.5, 0.8, 1.0` & `w_moving_car = 0.2, 0.3, 0.5` (`RQ3, RQ5`).
+- [ ] **A5 (`S`):** Detector & budget `SuperPoint` vs `ORB`, `nfeatures = 1000, 2000, 4000` (`RQ5`).
+- [ ] **A6 (`S`):** Saliency weights `(α, β) = (1,0), (0.7,0.3), (0.5,0.5)` (`RQ6, hessian_cond`).
+- [ ] **A7 (`S`):** Depth prior weight `λ = 0, 0.01, 0.1, 1.0` (`RQ7, scale_drift`).
+- [ ] **A8 (`C`):** Motion compensation `M3` vs `M3-no-ICP` (`--no-compensation`) + `icp_iters = 5, 10, 20` (`RQ4`).
+
+---
+
+## 4. Git Workflow Conventions & Quick Commands
+
+### 4.1 Git / GitHub Hygiene (`NFR-6`, `CR-5`)
+* **Branches:** Use `<type>/<description>-kebab-case` (`feat/`, `fix/`, `docs/`, `refactor/`, `test/`).
+* **Commits:** Conventional commits `<type>(<scope>): <imperative summary>` (`≤50` chars, lowercase); one logical change per commit.
+* **Safety:** Never commit datasets (`data/`), model weights (`*.pth`, `*.pt`), or `.env` secrets; never `git push --force` on `main`/`master`.
+
+### 4.2 Quick Reference Commands
+
+```powershell
+# 1) Setup & Smoke Test
+python -m venv .venv; .\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python main.py --config configs/baseline.yaml --seq data/sequences/09 --dry-run
+
+# 2) Run Methods Under Test (M1, M2, M2-mask, M2b, M3) on KITTI 09
+python main.py --config configs/baseline.yaml --seq data/sequences/09 --out experiments/baseline
+python main.py --config configs/hard_temporal.yaml --seq data/sequences/09 --out experiments/hard_temporal
+python main.py --config configs/mask_only.yaml --seq data/sequences/09 --out experiments/mask_only
+python main.py --config configs/soft_weight.yaml --seq data/sequences/09 --out experiments/soft
+python main.py --config configs/motion_comp.yaml --seq data/sequences/09 --out experiments/motion_09
+
+# 3) Evaluate ATE, RPE, Diagnostics & Visualizations
+python -m evaluation.ate --gt data/sequences/09.txt --pred experiments/motion_09/poses_pred.txt --align se3
+python -m evaluation.rpe --gt data/sequences/09.txt --pred experiments/motion_09/poses_pred.txt --delta 100
+python -m evaluation.diagnostics --gt data/sequences/09.txt --pred experiments/motion_09/poses_pred.txt --per-frame experiments/motion_09/per_frame.csv
+python -m evaluation.trajectory_visualization --gt data/sequences/09.txt --pred experiments/motion_09/poses_pred.txt --out experiments/motion_09/trajectory.png
+python scripts/plot_pareto.py --runs experiments/*/metrics.json --out experiments/tradeoff.png
+```
