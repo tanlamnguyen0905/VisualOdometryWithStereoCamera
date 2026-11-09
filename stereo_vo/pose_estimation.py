@@ -1,0 +1,482 @@
+"""Pose estimation with Protected 5-Point / PnP RANSAC Init and Hybrid Bundle Adjustment.
+
+Implements:
+    - FR-9: Pose estimation initialized on protected static set {Road, Building, Pole}
+    - FR-20: Mandatory geometric verification (RANSAC + robust Huber/Tukey loss)
+    - FR-21: Hybrid Bundle Adjustment objective E:
+          E = sum_{i in static} rho(||e_reproj(i)||^2)
+            + sum_{j in comp}   w_sem(j) * rho(||e_reproj(j)||^2)
+            + lambda * sum_{k}  ||Depth(k) - D_sem(k)||^2
+
+Note on Jacobian with object velocity (NFR-5):
+    When estimating camera pose theta = (rvec, tvec) in R^6, the 2x6 reprojection Jacobian is
+    J_cam = d pi(R(rvec) X + tvec) / d (rvec, tvec). If an object velocity v_obj = (omega_obj, u_obj)
+    is jointly refined over frame interval dt (FR-17, PROJECT_DEFINITION.md §4.4), the warped 3D
+    point is X_comp(v_obj) = exp(-[v_obj] dt) X_dyn, and the extended Jacobian block is:
+        de_reproj / dv_obj = - (d pi / d X_cam) @ R_cam @ d(T_obj^-1 X_dyn) / dv_obj.
+    By default, `motion_compensation.py` estimates `T_obj` via 3D-3D ICP first and passes the warped
+    pseudo-static points `X_comp = T_obj^-1 * X_dyn` into `estimate()`, keeping the pose BA 6-DoF
+    and real-time (`THEORY_NOTE.md §2.4`).
+
+Spec reference: docs/PROJECT_DEFINITION.md §4.1, §4.4 & §5.1
+"""
+
+from __future__ import annotations
+
+from typing import Any, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+from scipy.optimize import least_squares
+
+from evaluation.diagnostics import compute_hessian_diagnostics
+
+try:
+    import cv2
+except ImportError:  # pragma: no cover
+    cv2 = None  # type: ignore[assignment]
+
+# Cityscapes label IDs for protected static classes {road: 0, building: 2, pole: 5}
+CITYSCAPES_NAME_TO_ID: dict[str, int] = {
+    "road": 0,
+    "sidewalk": 1,
+    "building": 2,
+    "wall": 3,
+    "fence": 4,
+    "pole": 5,
+    "traffic light": 6,
+    "traffic sign": 7,
+    "vegetation": 8,
+    "terrain": 9,
+    "sky": 10,
+    "person": 11,
+    "rider": 12,
+    "car": 13,
+    "truck": 14,
+    "bus": 15,
+    "train": 16,
+    "motorcycle": 17,
+    "bicycle": 18,
+}
+
+
+def _rodrigues_to_mat(rvec: np.ndarray) -> np.ndarray:
+    """Convert a 3-vector axis-angle `rvec` into a `3x3` rotation matrix `R in SO(3)`."""
+    r = np.asarray(rvec, dtype=np.float64).reshape(3)
+    if cv2 is not None:
+        R, _ = cv2.Rodrigues(r)
+        return R.astype(np.float64)
+    theta = float(np.linalg.norm(r))
+    if theta < 1e-12:
+        return np.eye(3, dtype=np.float64)
+    k = r / theta
+    K_cross = np.array(
+        [[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]],
+        dtype=np.float64,
+    )
+    return np.eye(3, dtype=np.float64) + np.sin(theta) * K_cross + (1.0 - np.cos(theta)) * (K_cross @ K_cross)
+
+
+def _mat_to_rodrigues(R: np.ndarray) -> np.ndarray:
+    """Convert a `3x3` rotation matrix `R in SO(3)` into a 3-vector axis-angle `rvec`."""
+    R_mat = np.asarray(R, dtype=np.float64).reshape(3, 3)
+    if cv2 is not None:
+        rvec, _ = cv2.Rodrigues(R_mat)
+        return rvec.reshape(3).astype(np.float64)
+    trace_val = np.clip((np.trace(R_mat) - 1.0) * 0.5, -1.0, 1.0)
+    theta = float(np.arccos(trace_val))
+    if theta < 1e-12:
+        return np.zeros(3, dtype=np.float64)
+    axis = np.array(
+        [R_mat[2, 1] - R_mat[1, 2], R_mat[0, 2] - R_mat[2, 0], R_mat[1, 0] - R_mat[0, 1]],
+        dtype=np.float64,
+    ) / (2.0 * np.sin(theta))
+    return axis * theta
+
+
+def project_points(pts3d: np.ndarray, rvec: np.ndarray, tvec: np.ndarray, K: np.ndarray) -> np.ndarray:
+    """Project 3D points `X` into 2D pixel coordinates `pi(R X + t)` using intrinsics `K`.
+
+    Args:
+        pts3d: `(N, 3)` 3D points in previous camera frame.
+        rvec: `(3,)` axis-angle rotation vector (`T_{curr <- prev}`).
+        tvec: `(3,)` translation vector (`T_{curr <- prev}`).
+        K: `(3, 3)` camera intrinsic matrix.
+
+    Returns:
+        `(N, 2)` float64 projected pixel coordinates `(u, v)`.
+    """
+    R = _rodrigues_to_mat(rvec)
+    t = np.asarray(tvec, dtype=np.float64).reshape(1, 3)
+    X_cam = ( np.asarray(pts3d, dtype=np.float64) @ R.T ) + t
+    z = np.where(np.abs(X_cam[:, 2:3]) > 1e-6, X_cam[:, 2:3], 1e-6)
+    x_norm = X_cam[:, :2] / z
+    fx, fy = float(K[0, 0]), float(K[1, 1])
+    cx, cy = float(K[0, 2]), float(K[1, 2])
+    u = fx * x_norm[:, 0] + cx
+    v = fy * x_norm[:, 1] + cy
+    return np.column_stack((u, v))
+
+
+def _solve_pnp_ransac(
+    pts3d: np.ndarray,
+    pts2d: np.ndarray,
+    K: np.ndarray,
+    iters: int,
+    reproj_thresh: float,
+    confidence: float,
+    rvec_init: Optional[np.ndarray] = None,
+    tvec_init: Optional[np.ndarray] = None,
+) -> Tuple[bool, np.ndarray, np.ndarray, np.ndarray]:
+    """Run PnP + RANSAC using OpenCV `solvePnPRansac` (with SVD/LM fallback if cv2 unavailable)."""
+    n = len(pts3d)
+    if n < 4:
+        return False, np.zeros(3, dtype=np.float64), np.zeros(3, dtype=np.float64), np.zeros(n, dtype=bool)
+
+    if cv2 is not None:
+        use_guess = rvec_init is not None and tvec_init is not None
+        r_in = np.asarray(rvec_init, dtype=np.float64).reshape(3, 1) if use_guess else np.zeros((3, 1), dtype=np.float64)
+        t_in = np.asarray(tvec_init, dtype=np.float64).reshape(3, 1) if use_guess else np.zeros((3, 1), dtype=np.float64)
+        flag = cv2.SOLVEPNP_ITERATIVE if use_guess else cv2.SOLVEPNP_EPNP
+        try:
+            ok, rvec, tvec, inliers = cv2.solvePnPRansac(
+                objectPoints=pts3d.astype(np.float64),
+                imagePoints=pts2d.astype(np.float64),
+                cameraMatrix=K.astype(np.float64),
+                distCoeffs=None,
+                rvec=r_in,
+                tvec=t_in,
+                useExtrinsicGuess=use_guess,
+                iterationsCount=int(iters),
+                reprojectionError=float(reproj_thresh),
+                confidence=float(confidence),
+                flags=flag,
+            )
+        except cv2.error:
+            ok, rvec, tvec, inliers = False, r_in, t_in, None
+
+        if not ok or inliers is None or len(inliers) == 0:
+            return False, np.zeros(3, dtype=np.float64), np.zeros(3, dtype=np.float64), np.zeros(n, dtype=bool)
+
+        inlier_mask = np.zeros(n, dtype=bool)
+        inlier_mask[inliers.reshape(-1)] = True
+        return True, rvec.reshape(3).astype(np.float64), tvec.reshape(3).astype(np.float64), inlier_mask
+
+    # Pure SciPy LM fallback when cv2 is not installed
+    r0 = np.zeros(3, dtype=np.float64) if rvec_init is None else np.asarray(rvec_init, dtype=np.float64).reshape(3)
+    t0 = np.zeros(3, dtype=np.float64) if tvec_init is None else np.asarray(tvec_init, dtype=np.float64).reshape(3)
+    x0 = np.concatenate((r0, t0))
+
+    def _res_fn(params: np.ndarray) -> np.ndarray:
+        proj = project_points(pts3d, params[:3], params[3:6], K)
+        return (proj - pts2d).reshape(-1)
+
+    sol = least_squares(_res_fn, x0, method="trf", loss="cauchy", f_scale=reproj_thresh, max_nfev=200)
+    proj_final = project_points(pts3d, sol.x[:3], sol.x[3:6], K)
+    errs = np.linalg.norm(proj_final - pts2d, axis=1)
+    inlier_mask = errs <= reproj_thresh
+    if np.sum(inlier_mask) < 4:
+        inlier_mask = errs <= np.percentile(errs, 75)
+    return True, sol.x[:3], sol.x[3:6], inlier_mask
+
+
+def refine_hybrid_ba(
+    pts3d_static: np.ndarray,
+    pts2d_static: np.ndarray,
+    K: np.ndarray,
+    rvec_init: np.ndarray,
+    tvec_init: np.ndarray,
+    weights_static: Optional[np.ndarray] = None,
+    pts3d_comp: Optional[np.ndarray] = None,
+    pts2d_comp: Optional[np.ndarray] = None,
+    weights_comp: Optional[np.ndarray] = None,
+    depths_pred: Optional[np.ndarray] = None,
+    depths_semantic: Optional[np.ndarray] = None,
+    depth_lambda: float = 0.0,
+    f_scale: float = 1.0,
+) -> Tuple[np.ndarray, np.ndarray, dict[str, float]]:
+    """Minimize the Hybrid Bundle Adjustment objective `E` via Levenberg-Marquardt (`FR-21`).
+
+    Objective (`PROJECT_DEFINITION.md §4.4`):
+        `E = sum_{i in static} w_i * rho_Huber(||e_reproj(i)||^2)
+           + sum_{j in comp}   w_sem(j) * rho_Huber(||e_reproj(j)||^2)
+           + lambda * sum_{k}  ||Depth(k) - D_semantic(k)||^2`
+
+    Args:
+        pts3d_static: `(N_s, 3)` inlier static 3D landmarks.
+        pts2d_static: `(N_s, 2)` inlier static 2D observations.
+        K: `(3, 3)` intrinsic matrix.
+        rvec_init: `(3,)` initial rotation vector from RANSAC.
+        tvec_init: `(3,)` initial translation vector from RANSAC.
+        weights_static: Optional `(N_s,)` soft weights `w_i in (0, 1]` (`FR-16`).
+        pts3d_comp: Optional `(N_c, 3)` ICP-warped pseudo-static 3D points `X_comp = T_obj^-1 X_dyn` (`FR-17`).
+        pts2d_comp: Optional `(N_c, 2)` 2D observations for compensated points (`FR-17`).
+        weights_comp: Optional `(N_c,)` semantic confidence weights `w_sem(j)` (`FR-17`).
+        depths_pred: Optional `(N_d,)` current landmark depths `Z` for depth-prior term (`FR-18`).
+        depths_semantic: Optional `(N_d,)` semantic bbox depth priors `D_sem` (`FR-18`).
+        depth_lambda: Regularization weight `lambda >= 0` (`FR-18`).
+        f_scale: Huber loss inlier scale in pixels (`default = 1.0`).
+
+    Returns:
+        Tuple `(rvec_opt, tvec_opt, diagnostics_dict)` where `diagnostics_dict` contains
+        `hessian_cond`, `hessian_rank`, and `final_cost`.
+    """
+    n_s = len(pts3d_static)
+    if n_s < 4:
+        return rvec_init, tvec_init, {"hessian_cond": float("inf"), "hessian_rank": 0, "final_cost": 0.0}
+
+    if weights_static is not None and len(weights_static) == n_s:
+        sqrt_w_s = np.sqrt(np.clip(np.asarray(weights_static, dtype=np.float64), 1e-4, 1.0)).reshape(-1, 1)
+    else:
+        sqrt_w_s = np.ones((n_s, 1), dtype=np.float64)
+
+    has_comp = (
+        pts3d_comp is not None
+        and pts2d_comp is not None
+        and len(pts3d_comp) > 0
+        and len(pts3d_comp) == len(pts2d_comp)
+    )
+    if has_comp:
+        p3d_c = np.asarray(pts3d_comp, dtype=np.float64)
+        p2d_c = np.asarray(pts2d_comp, dtype=np.float64)
+        if weights_comp is not None and len(weights_comp) == len(p3d_c):
+            sqrt_w_c = np.sqrt(np.clip(np.asarray(weights_comp, dtype=np.float64), 1e-4, 1.0)).reshape(-1, 1)
+        else:
+            sqrt_w_c = np.full((len(p3d_c), 1), np.sqrt(0.3), dtype=np.float64)
+
+    has_depth_prior = (
+        depth_lambda > 0.0
+        and depths_pred is not None
+        and depths_semantic is not None
+        and len(depths_pred) > 0
+        and len(depths_pred) == len(depths_semantic)
+    )
+    if has_depth_prior:
+        d_pred = np.asarray(depths_pred, dtype=np.float64)
+        d_sem = np.asarray(depths_semantic, dtype=np.float64)
+        sqrt_lam = float(np.sqrt(depth_lambda))
+
+    def _residual_vector(params: np.ndarray) -> np.ndarray:
+        rvec_p = params[:3]
+        tvec_p = params[3:6]
+        proj_s = project_points(pts3d_static, rvec_p, tvec_p, K)
+        res_s = ((proj_s - pts2d_static) * sqrt_w_s).reshape(-1)
+        parts = [res_s]
+
+        if has_comp:
+            proj_c = project_points(p3d_c, rvec_p, tvec_p, K)
+            res_c = ((proj_c - p2d_c) * sqrt_w_c).reshape(-1)
+            parts.append(res_c)
+
+        if has_depth_prior:
+            # Depth in current camera frame Z_curr = (R X + t)_z vs D_sem
+            R_p = _rodrigues_to_mat(rvec_p)
+            n_d = min(len(d_pred), len(pts3d_static))
+            z_curr = (pts3d_static[:n_d] @ R_p[2, :]) + tvec_p[2]
+            res_d = sqrt_lam * (z_curr - d_sem[:n_d])
+            parts.append(res_d)
+
+        return np.concatenate(parts)
+
+    x0 = np.concatenate((np.asarray(rvec_init, dtype=np.float64).reshape(3), np.asarray(tvec_init, dtype=np.float64).reshape(3)))
+    sol = least_squares(
+        _residual_vector,
+        x0,
+        method="trf",
+        loss="huber",
+        f_scale=float(f_scale),
+        max_nfev=50,
+    )
+
+    hess_diag = compute_hessian_diagnostics(sol.jac)
+    hess_diag["final_cost"] = float(sol.cost)
+    return sol.x[:3].astype(np.float64), sol.x[3:6].astype(np.float64), hess_diag
+
+
+def estimate(
+    pts3d: np.ndarray,
+    pts2d: np.ndarray,
+    K: np.ndarray,
+    W: Optional[np.ndarray],
+    cfg: Mapping[str, Any],
+    semantic_labels: Optional[Sequence[int | str] | np.ndarray] = None,
+    compensated_pts3d: Optional[np.ndarray] = None,
+    compensated_pts2d: Optional[np.ndarray] = None,
+    compensated_weights: Optional[np.ndarray] = None,
+    depths_semantic: Optional[np.ndarray] = None,
+    return_details: bool = False,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray] | Tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
+    """Estimate relative camera pose `(R, t)` via Protected RANSAC Init + Hybrid BA (`FR-9, FR-20, FR-21`).
+
+    Contract (`PROJECT_DEFINITION.md §5.3 IR-4`):
+        `pose_estimation.estimate(pts3d, pts2d, K, W, cfg) -> (R, t, inliers)`
+
+    Note on convention:
+        - `(R, t)` transforms 3D landmarks from frame `t-1` to frame `t`: `X_t = R @ X_{t-1} + t`.
+        - Relative camera motion in world frame (`T_{t-1 -> t}`) is the inverse `pose_4x4 = T_{curr<-prev}^-1`,
+          so global trajectory accumulates via `T_global(t) = T_global(t-1) @ pose_4x4`.
+
+    Args:
+        pts3d: `(N, 3)` 3D landmarks in frame `t-1` camera coordinates.
+        pts2d: `(N, 2)` matched 2D observations in frame `t`.
+        K: `(3, 3)` camera intrinsic matrix.
+        W: Optional `(N,)` diagonal soft weights `w_i in [0, 1]` (or `(N, N)` diagonal matrix).
+        cfg: Full YAML configuration dict or `ransac` sub-dict.
+        semantic_labels: Optional `(N,)` per-correspondence class IDs (Cityscapes `0..18`) or class names
+            used for Protected 5-point/PnP RANSAC initialization on `{road, building, pole}` (`FR-9`).
+        compensated_pts3d: Optional `(N_c, 3)` ICP-warped dynamic 3D points (`FR-17`).
+        compensated_pts2d: Optional `(N_c, 2)` 2D observations for compensated points (`FR-17`).
+        compensated_weights: Optional `(N_c,)` soft weights for compensated points (`FR-17`).
+        depths_semantic: Optional `(N,)` semantic bbox depth priors `D_sem` (`FR-18`).
+        return_details: If True, return a 4th dict containing `pose_4x4`, `hessian_cond`, `hessian_rank`,
+            `protected_init_used`, and `reproj_errors`.
+
+    Returns:
+        `(R, t, inliers)` (or `(R, t, inliers, details)` when `return_details=True`), where:
+            - `R`: `(3, 3)` float64 rotation matrix (`T_{curr <- prev}`)
+            - `t`: `(3,)` float64 translation vector (`T_{curr <- prev}`)
+            - `inliers`: `(N,)` boolean mask of accepted inliers
+    """
+    p3d = np.asarray(pts3d, dtype=np.float64)
+    p2d = np.asarray(pts2d, dtype=np.float64)
+    n = len(p3d)
+
+    ransac_cfg = cfg.get("ransac", cfg) if isinstance(cfg, Mapping) else {}
+    depth_cfg = cfg.get("depth_prior", {}) if isinstance(cfg, Mapping) else {}
+    motion_cfg = cfg.get("motion_comp", {}) if isinstance(cfg, Mapping) else {}
+
+    iters = int(ransac_cfg.get("iters", 1000))
+    reproj_thresh = float(ransac_cfg.get("reproj_thresh", 2.0))
+    confidence = float(ransac_cfg.get("confidence", 0.999))
+    protected_names = [str(c).lower() for c in ransac_cfg.get("protected_classes", ["road", "building", "pole"])]
+    protected_ids = {CITYSCAPES_NAME_TO_ID[name] for name in protected_names if name in CITYSCAPES_NAME_TO_ID}
+
+    if n < 4:
+        R_id = np.eye(3, dtype=np.float64)
+        t_zero = np.zeros(3, dtype=np.float64)
+        inliers_empty = np.zeros(n, dtype=bool)
+        details = {
+            "pose_4x4": np.eye(4, dtype=np.float64),
+            "hessian_cond": float("inf"),
+            "hessian_rank": 0,
+            "protected_init_used": False,
+            "success": False,
+        }
+        return (R_id, t_zero, inliers_empty, details) if return_details else (R_id, t_zero, inliers_empty)
+
+    # Extract 1-D weight vector from W if provided
+    weights_1d: Optional[np.ndarray] = None
+    if W is not None:
+        w_arr = np.asarray(W, dtype=np.float64)
+        if w_arr.ndim == 2 and w_arr.shape[0] == w_arr.shape[1]:
+            weights_1d = np.diag(w_arr)
+        else:
+            weights_1d = w_arr.reshape(-1)
+
+    # FR-9: Protected RANSAC initialization on {Road, Building, Pole}
+    protected_init_used = False
+    rvec_guess: Optional[np.ndarray] = None
+    tvec_guess: Optional[np.ndarray] = None
+
+    if semantic_labels is not None and len(semantic_labels) == n:
+        prot_mask = np.zeros(n, dtype=bool)
+        for idx, lbl in enumerate(semantic_labels):
+            if isinstance(lbl, (int, np.integer)) and int(lbl) in protected_ids:
+                prot_mask[idx] = True
+            elif isinstance(lbl, str) and lbl.lower().strip() in protected_names:
+                prot_mask[idx] = True
+
+        if int(np.sum(prot_mask)) >= 6:
+            ok_prot, r_prot, t_prot, inl_prot = _solve_pnp_ransac(
+                pts3d=p3d[prot_mask],
+                pts2d=p2d[prot_mask],
+                K=K,
+                iters=iters,
+                reproj_thresh=reproj_thresh,
+                confidence=confidence,
+            )
+            if ok_prot and int(np.sum(inl_prot)) >= 4:
+                protected_init_used = True
+                rvec_guess = r_prot
+                tvec_guess = t_prot
+
+    # Full RANSAC verification across all candidate correspondences (FR-20: never replace RANSAC)
+    ok, rvec, tvec, inlier_mask = _solve_pnp_ransac(
+        pts3d=p3d,
+        pts2d=p2d,
+        K=K,
+        iters=iters,
+        reproj_thresh=reproj_thresh,
+        confidence=confidence,
+        rvec_init=rvec_guess,
+        tvec_init=tvec_guess,
+    )
+
+    if not ok or int(np.sum(inlier_mask)) < 4:
+        R_id = np.eye(3, dtype=np.float64)
+        t_zero = np.zeros(3, dtype=np.float64)
+        inliers_empty = np.zeros(n, dtype=bool)
+        details = {
+            "pose_4x4": np.eye(4, dtype=np.float64),
+            "hessian_cond": float("inf"),
+            "hessian_rank": 0,
+            "protected_init_used": protected_init_used,
+            "success": False,
+        }
+        return (R_id, t_zero, inliers_empty, details) if return_details else (R_id, t_zero, inliers_empty)
+
+    # FR-21: Hybrid Bundle Adjustment refinement on RANSAC inliers (+ optional compensated objects & depth prior)
+    w_inliers = weights_1d[inlier_mask] if weights_1d is not None else None
+    d_sem_inliers = depths_semantic[inlier_mask] if depths_semantic is not None and len(depths_semantic) == n else None
+    depth_lambda = float(depth_cfg.get("lambda", 0.0)) if bool(depth_cfg.get("enabled", False)) else 0.0
+
+    comp_enabled = bool(motion_cfg.get("enabled", True)) if isinstance(motion_cfg, Mapping) else True
+    c_p3d = compensated_pts3d if comp_enabled else None
+    c_p2d = compensated_pts2d if comp_enabled else None
+    c_w = compensated_weights if comp_enabled else None
+
+    rvec_opt, tvec_opt, ba_diag = refine_hybrid_ba(
+        pts3d_static=p3d[inlier_mask],
+        pts2d_static=p2d[inlier_mask],
+        K=K,
+        rvec_init=rvec,
+        tvec_init=tvec,
+        weights_static=w_inliers,
+        pts3d_comp=c_p3d,
+        pts2d_comp=c_p2d,
+        weights_comp=c_w,
+        depths_pred=p3d[inlier_mask, 2],
+        depths_semantic=d_sem_inliers,
+        depth_lambda=depth_lambda,
+    )
+
+    # Recompute final inliers after Hybrid BA refinement
+    proj_all = project_points(p3d, rvec_opt, tvec_opt, K)
+    reproj_errors = np.linalg.norm(proj_all - p2d, axis=1)
+    final_inliers = reproj_errors <= reproj_thresh
+    if int(np.sum(final_inliers)) < 4:
+        final_inliers = inlier_mask
+
+    R_opt = _rodrigues_to_mat(rvec_opt)
+    t_opt = tvec_opt.reshape(3)
+
+    # Relative camera motion T_{prev -> curr} = (T_{curr <- prev})^-1
+    T_curr_from_prev = np.eye(4, dtype=np.float64)
+    T_curr_from_prev[:3, :3] = R_opt
+    T_curr_from_prev[:3, 3] = t_opt
+    pose_4x4 = np.linalg.inv(T_curr_from_prev)
+
+    if return_details:
+        details = {
+            "pose_4x4": pose_4x4,
+            "T_curr_from_prev": T_curr_from_prev,
+            "hessian_cond": ba_diag["hessian_cond"],
+            "hessian_rank": ba_diag["hessian_rank"],
+            "final_cost": ba_diag["final_cost"],
+            "protected_init_used": protected_init_used,
+            "reproj_errors": reproj_errors,
+            "success": True,
+        }
+        return R_opt, t_opt, final_inliers, details
+
+    return R_opt, t_opt, final_inliers
+
