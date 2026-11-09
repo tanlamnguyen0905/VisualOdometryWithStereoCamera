@@ -1,0 +1,85 @@
+# M1: Geometric-Only Baseline (ORB/SuperPoint + Protected RANSAC + Huber BA)
+# Spec: docs/PROJECT_DEFINITION.md §5.1 (FR-28, FR-29) & §6.1
+
+method: M1_baseline
+seed: 42
+
+feature:
+  type: orb                    # 'superpoint' | 'orb' | 'sift'
+  nfeatures: 2000
+  scaleFactor: 1.2
+  nlevels: 8
+  nms_radius: 4
+
+saliency:
+  enabled: false
+  alpha: 0.7
+  beta: 0.3
+
+matcher:
+  type: bf                     # 'bf' | 'flann'
+  ratio: 0.75
+  max_epipolar_diff: 2.0       # px (rectified horizontal epipolar tolerance)
+
+triangulation:
+  min_disparity: 1.0           # px (FR-7)
+  min_depth: 0.5               # m
+  max_depth: 80.0              # m (FR-7)
+
+ransac:
+  iters: 1000
+  reproj_thresh: 2.0           # px
+  confidence: 0.999
+  protected_classes:           # FR-9: 5-point/PnP protected static classes
+    - road
+    - building
+    - pole
+
+semantic:
+  enabled: false
+  model: yolov8n-seg           # 'yolov8n-seg' | 'yolov8m-seg' | 'fast-scnn'
+  classes:
+    - person
+    - car
+    - truck
+    - bus
+    - motorcycle
+    - bicycle
+  threshold: 0.5
+  dilation: 1                  # px
+  tau_conf: 0.3                # FR-13: skip frame if mean dynamic conf < tau_conf
+  tau_motion: 2.5              # px (FR-14: 3-frame residual threshold)
+  temporal_window: 3           # frames (t-2..t)
+  mode: none                   # 'none' | 'mask_only' | 'hard_temporal' | 'soft_weight' | 'motion_comp'
+
+soft_weight:
+  enabled: false
+  alpha: 0.8                   # sigmoid slope k
+  table:
+    road: 0.95
+    building: 0.95
+    pole: 0.90
+    parked_car: 0.90
+    pedestrian: 0.50
+    moving_car: 0.30
+
+motion_comp:
+  enabled: false
+  icp_iters: 15
+  rigid_classes:
+    - car
+    - truck
+    - bus
+
+depth_prior:
+  enabled: false
+  lambda: 0.0                  # FR-18: disabled in M1
+  object_widths:
+    car: 1.8                   # m
+    truck: 2.5                 # m
+    bus: 2.6                   # m
+    person: 0.6                # m
+
+evaluation:
+  align: se3                   # 'none' | 'se3' | 'sim3' (FR-23)
+

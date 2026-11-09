@@ -44,10 +44,10 @@
 - [ ] **0.8 (`M`, `NFR-5`):** Enforce `Args/Returns` docstrings across all implemented modules and document `∂e/∂v_obj` Jacobian block.
 
 ### Phase 1 — Data Ingestion & Calibration (`FR-1..FR-3`, `DR-1..DR-7`)
-- [ ] **1.1 (`M`, `FR-1`):** Implement stereo sequence loader (`image_0/*.png`, `image_1/*.png`) ordered by `times.txt`.
-- [ ] **1.2 (`M`, `FR-2`):** Implement `calib.txt` parser exposing `K, f, cx, cy, B` (`B = (P0[0,3]-P1[0,3])/f ≈ 0.537 m`).
-- [ ] **1.3 (`M`, `FR-3`):** Implement ground-truth pose parser (`data/sequences/<seq>.txt` → `N` `4×4` `SE(3)` matrices, `T_0 = I`).
-- [ ] **1.4 (`M`):** Add fail-fast length assertion `len(image_0) == len(image_1) == len(poses) == len(times)` and unit tests in `tests/test_data.py`.
+- [x] **1.1 (`M`, `FR-1`):** Implement stereo sequence loader (`image_0/*.png`, `image_1/*.png`) ordered by `times.txt` in `stereo_vo/dataset.py`.
+- [x] **1.2 (`M`, `FR-2`):** Implement `calib.txt` parser exposing `K, f, cx, cy, B` (`B = (P0[0,3]-P1[0,3])/f ≈ 0.537 m`) in `stereo_vo/dataset.py`.
+- [x] **1.3 (`M`, `FR-3`):** Implement ground-truth pose parser (`data/sequences/<seq>.txt` → `N` `4×4` `SE(3)` matrices, `T_0 = I`) and `save_kitti_poses` (`FR-22`) in `stereo_vo/dataset.py`.
+- [x] **1.4 (`M`):** Add fail-fast length assertion `len(image_0) == len(image_1) == len(poses) == len(times)` and unit tests in `tests/test_data.py`.
 
 ### Phase 2 — Stereo VO Baseline, Saliency & Protected Init (`FR-4..FR-9`)
 - [ ] **2.1 (`M`, `FR-4`):** Implement `stereo_vo/feature_extraction.py` supporting `SuperPoint` (primary) and `ORB`/`SIFT` fallback via YAML config.
@@ -80,7 +80,7 @@
 - [ ] **5.3 (`M`, `FR-25`):** Log per-frame runtime breakdown (`t_feat, t_seg, t_match, t_tri, t_pose, t_ba, t_total, FPS`) and `skip_ratio`.
 - [ ] **5.4 (`S`, `FR-26`):** Create `evaluation/diagnostics.py` computing `inlier_gain, hessian_cond, scale_drift, mask_ratio, moving_ratio, parked_kept, failure_rate`.
 - [ ] **5.5 (`S`, `FR-27`):** Create `evaluation/trajectory_visualization.py` and `scripts/plot_pareto.py` (`trajectory.png`, `error_curve.png`, `tradeoff.png`, `hessian.png`).
-- [ ] **5.6 (`M`, `FR-28, FR-29`):** Create 5 core YAML configs in `configs/`: `baseline.yaml` (`M1`), `hard_temporal.yaml` (`M2`), `mask_only.yaml` (`M2-mask`), `soft_weight.yaml` (`M2b`), `motion_comp.yaml` (`M3`).
+- [x] **5.6 (`M`, `FR-28, FR-29`):** Create 5 core YAML configs in `configs/`: `baseline.yaml` (`M1`), `hard_temporal.yaml` (`M2`), `mask_only.yaml` (`M2-mask`), `soft_weight.yaml` (`M2b`), `motion_comp.yaml` (`M3`) + schema validator in `main.py` & `tests/test_configs.py`.
 - [ ] **5.7 (`M`, `IR-6`):** Create `scripts/run_baselines.sh` to automate `M1 / M2-mask / M2 / M2b / M3` runs.
 - [ ] **5.8 (`S`):** Add tests in `tests/test_evaluation.py` and `tests/test_configs.py`.
 

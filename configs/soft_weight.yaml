@@ -1,0 +1,86 @@
+# M2b: Adaptive Soft-Weighting in Bundle Adjustment + Saliency Sampling
+# Uses diagonal weight matrix W (Sigma w_i ||e_i||^2) instead of binary 0/1 drop.
+# Spec: docs/PROJECT_DEFINITION.md §4.3-2, §4.3-4 & §5.1 (FR-5, FR-16, FR-28)
+
+method: M2b_soft_weight
+seed: 42
+
+feature:
+  type: superpoint             # SuperPoint primary (falls back to ORB if weights unavailable)
+  nfeatures: 2000
+  scaleFactor: 1.2
+  nlevels: 8
+  nms_radius: 4
+
+saliency:
+  enabled: true                # FR-5: rho(x,y) = alpha*(1 - P_dyn) + beta*||grad I||
+  alpha: 0.7
+  beta: 0.3
+
+matcher:
+  type: bf
+  ratio: 0.75
+  max_epipolar_diff: 2.0
+
+triangulation:
+  min_disparity: 1.0
+  min_depth: 0.5
+  max_depth: 80.0
+
+ransac:
+  iters: 1000
+  reproj_thresh: 2.0
+  confidence: 0.999
+  protected_classes:
+    - road
+    - building
+    - pole
+
+semantic:
+  enabled: true
+  model: yolov8n-seg
+  classes:
+    - person
+    - car
+    - truck
+    - bus
+    - motorcycle
+    - bicycle
+  threshold: 0.5
+  dilation: 1
+  tau_conf: 0.3
+  tau_motion: 2.5
+  temporal_window: 3
+  mode: soft_weight
+
+soft_weight:
+  enabled: true
+  alpha: 0.8
+  table:
+    road: 0.95
+    building: 0.95
+    pole: 0.90
+    parked_car: 0.90
+    pedestrian: 0.50
+    moving_car: 0.30
+
+motion_comp:
+  enabled: false
+  icp_iters: 15
+  rigid_classes:
+    - car
+    - truck
+    - bus
+
+depth_prior:
+  enabled: false
+  lambda: 0.0
+  object_widths:
+    car: 1.8
+    truck: 2.5
+    bus: 2.6
+    person: 0.6
+
+evaluation:
+  align: se3
+

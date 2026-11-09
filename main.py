@@ -89,14 +89,58 @@ def parse_args(argv=None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+REQUIRED_CONFIG_SECTIONS: dict[str, tuple[str, ...]] = {
+    "feature": ("type", "nfeatures", "scaleFactor", "nlevels"),
+    "saliency": ("alpha", "beta"),
+    "matcher": ("type", "ratio"),
+    "triangulation": ("max_depth", "min_disparity"),
+    "ransac": ("iters", "reproj_thresh", "confidence", "protected_classes"),
+    "semantic": ("model", "classes", "threshold", "dilation", "tau_conf", "tau_motion"),
+    "soft_weight": ("alpha", "table"),
+    "motion_comp": ("enabled", "icp_iters"),
+    "depth_prior": ("lambda",),
+    "evaluation": ("align",),
+}
+
+
+def validate_config_schema(cfg: dict) -> list[str]:
+    """Validate YAML config dictionary against FR-29 schema.
+
+    Args:
+        cfg: Parsed YAML dictionary.
+
+    Returns:
+        List of validation error strings (empty if valid).
+    """
+    errors: list[str] = []
+    for section, keys in REQUIRED_CONFIG_SECTIONS.items():
+        if section not in cfg or not isinstance(cfg[section], dict):
+            errors.append(f"Missing or non-dict section '{section}'")
+            continue
+        sec_dict = cfg[section]
+        for k in keys:
+            if k not in sec_dict:
+                errors.append(f"Missing key '{section}.{k}'")
+
+    feat_type = cfg.get("feature", {}).get("type")
+    if feat_type is not None and feat_type not in ("superpoint", "orb", "sift"):
+        errors.append(f"Invalid feature.type={feat_type!r} (expected superpoint|orb|sift)")
+
+    align = cfg.get("evaluation", {}).get("align")
+    if align is not None and align not in ("none", "se3", "sim3"):
+        errors.append(f"Invalid evaluation.align={align!r} (expected none|se3|sim3)")
+
+    return errors
+
+
 def load_config(path: Path) -> dict:
-    """Load YAML config with graceful handling for missing file (Task 0).
+    """Load YAML config with graceful handling for missing file (Task 0) and FR-29 schema validation.
 
     Args:
         path: Path to YAML.
 
     Returns:
-        Dict (empty if file missing, plus _missing flag).
+        Dict (empty if file missing, plus _missing and _schema_errors flags).
     """
     if not path.exists():
         return {"_missing": True, "_path": str(path)}
@@ -105,8 +149,9 @@ def load_config(path: Path) -> dict:
             data = yaml.safe_load(f) or {}
             data["_missing"] = False
             data["_path"] = str(path)
-            # hash for reproducibility (EVALUATION_PLAN.md:241)
+            # hash for reproducibility (PROJECT_DEFINITION.md §5.3 IR-3)
             data["_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+            data["_schema_errors"] = validate_config_schema(data)
             return data
     except Exception as e:
         return {"_missing": False, "_path": str(path), "_error": str(e)}
@@ -269,12 +314,17 @@ def main(argv=None) -> int:
     # 1) Config
     cfg = load_config(args.config)
     if cfg.get("_missing"):
-        print(f"[WARN] Config not found: {cfg['_path']} — using defaults (create configs/baseline.yaml for Task 7)")
+        print(f"[WARN] Config not found: {cfg['_path']} — using defaults")
     elif "_error" in cfg:
         print(f"[ERROR] Failed to parse config {cfg['_path']}: {cfg['_error']}", file=sys.stderr)
         return 2
     else:
-        print(f"[OK] Config loaded: {cfg['_path']}  sha256:{cfg.get('_sha256','?')}  keys={list(k for k in cfg.keys() if not k.startswith('_'))}")
+        schema_errs = cfg.get("_schema_errors", [])
+        if schema_errs:
+            for err in schema_errs:
+                print(f"[ERROR] Config schema ({cfg['_path']}): {err}", file=sys.stderr)
+            return 2
+        print(f"[OK] Config loaded & validated: {cfg['_path']}  sha256:{cfg.get('_sha256','?')}  method={cfg.get('method','?')}")
 
     # 2) Data validation (FR-1..FR-3)
     info = validate_sequence(args.seq)
