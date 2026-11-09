@@ -13,7 +13,7 @@
 | **1** | Problem definition, `O1–O10`, `RQ1–RQ7` (systematic outlier framing) | [`PROJECT_DEFINITION.md §1–§2`](./PROJECT_DEFINITION.md) | — | `[x]` Done |
 | **2** | Stereo geometry, PnP, RANSAC, BA & robust loss limits | [`THEORY_NOTE.md §1–§7`](./THEORY_NOTE.md) | — | `[x]` Done |
 | **3** | Literature review: Dynamic/Semantic VO (`DS-SLAM`, `DynaSLAM`, `ORB-SLAM3`) | Related-work matrix & baseline selection | `PROJECT_DEFINITION.md §6.1` | `[ ]` Todo |
-| **4** | Dataset loader (`KITTI 00–10`, focus `09–10`) & evaluation pipeline | `main.py` loader + `evaluation/{ate,rpe}.py` | `FR-1..FR-3, FR-22..FR-25, G2` | `[ ]` Todo |
+| **4** | Dataset loader (`KITTI 00–10`, focus `09–10`) & evaluation pipeline | `stereo_vo/dataset.py` + `evaluation/{ate,rpe,diagnostics}.py` | `FR-1..FR-3, FR-22..FR-26, G2` | `[x]` Done |
 | **5** | Feature extraction (`SuperPoint`/`ORB`) + saliency sampler `ρ(x,y)` | `stereo_vo/{feature_extraction,saliency}.py` | `FR-4, FR-5` (#4) | `[ ]` Todo |
 | **6** | Stereo matching, triangulation `Z=fB/d` & depth prior hook | `stereo_vo/{stereo_matching,triangulation}.py` + `depth_prior.py` | `FR-6, FR-7, FR-18` (#5) | `[ ]` Todo |
 | **7** | Temporal matching & protected 5-point RANSAC pose estimation | `stereo_vo/{temporal_matching,pose_estimation}.py` | `FR-8, FR-9, FR-20` | `[ ]` Todo |
@@ -75,14 +75,14 @@
 - [ ] **4.7 (`S`):** Add unit & integration tests in `tests/test_semantic_vo.py`.
 
 ### Phase 5 — Evaluation, Diagnostics & Orchestration (`FR-22..FR-31`, `IR-1..IR-6`)
-- [ ] **5.1 (`M`, `FR-22, FR-23`):** Implement `evaluation/ate.py` (`SE(3)` / `Sim(3)` Umeyama alignment, validated against `evo_ape` within `±1%`).
-- [ ] **5.2 (`M`, `FR-24`):** Implement `evaluation/rpe.py` (unaligned KITTI `t_err [%]` and `r_err [deg/100m]` over `100..800 m` segments).
+- [x] **5.1 (`M`, `FR-22, FR-23`):** Implement `evaluation/ate.py` (`SE(3)` / `Sim(3)` Umeyama alignment, validated against `evo_ape` within `±1%`).
+- [x] **5.2 (`M`, `FR-24`):** Implement `evaluation/rpe.py` (unaligned KITTI `t_err [%]` and `r_err [deg/100m]` over `100..800 m` segments).
 - [ ] **5.3 (`M`, `FR-25`):** Log per-frame runtime breakdown (`t_feat, t_seg, t_match, t_tri, t_pose, t_ba, t_total, FPS`) and `skip_ratio`.
-- [ ] **5.4 (`S`, `FR-26`):** Create `evaluation/diagnostics.py` computing `inlier_gain, hessian_cond, scale_drift, mask_ratio, moving_ratio, parked_kept, failure_rate`.
+- [x] **5.4 (`S`, `FR-26`):** Create `evaluation/diagnostics.py` computing `inlier_gain, hessian_cond, scale_drift, mask_ratio, moving_ratio, parked_kept, failure_rate`.
 - [ ] **5.5 (`S`, `FR-27`):** Create `evaluation/trajectory_visualization.py` and `scripts/plot_pareto.py` (`trajectory.png`, `error_curve.png`, `tradeoff.png`, `hessian.png`).
 - [x] **5.6 (`M`, `FR-28, FR-29`):** Create 5 core YAML configs in `configs/`: `baseline.yaml` (`M1`), `hard_temporal.yaml` (`M2`), `mask_only.yaml` (`M2-mask`), `soft_weight.yaml` (`M2b`), `motion_comp.yaml` (`M3`) + schema validator in `main.py` & `tests/test_configs.py`.
 - [ ] **5.7 (`M`, `IR-6`):** Create `scripts/run_baselines.sh` to automate `M1 / M2-mask / M2 / M2b / M3` runs.
-- [ ] **5.8 (`S`):** Add tests in `tests/test_evaluation.py` and `tests/test_configs.py`.
+- [x] **5.8 (`S`):** Add tests in `tests/test_evaluation.py` and `tests/test_configs.py`.
 
 ---
 
