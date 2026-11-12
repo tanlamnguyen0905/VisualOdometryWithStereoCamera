@@ -230,11 +230,23 @@ class StereoFramePair:
 
     index: int
     timestamp: float
-    left_path: Path
-    right_path: Path
+    left_path: Path = Path("")
+    right_path: Path = Path("")
     left_img: Optional[np.ndarray] = None
     right_img: Optional[np.ndarray] = None
     gt_pose: Optional[np.ndarray] = None
+
+    @property
+    def image_left(self) -> Optional[np.ndarray]:
+        return self.left_img
+
+    @property
+    def image_right(self) -> Optional[np.ndarray]:
+        return self.right_img
+
+    @property
+    def pose_gt(self) -> Optional[np.ndarray]:
+        return self.gt_pose
 
 
 class KittiStereoSequence:
@@ -346,6 +358,15 @@ class KittiStereoSequence:
     def __len__(self) -> int:
         """Return total number of stereo frames in the sequence."""
         return len(self.left_paths)
+
+    def __getitem__(self, index: int) -> StereoFramePair:
+        """Allow subscript indexing sequence[idx]."""
+        return self.get_frame(index, load_images=True)
+
+    @property
+    def poses_gt(self) -> Optional[np.ndarray]:
+        """Alias for gt_poses."""
+        return self.gt_poses
 
     def load_image_pair(self, index: int, grayscale: bool = True) -> Tuple[np.ndarray, np.ndarray]:
         """Load the rectified `(left, right)` stereo image pair at `index`.

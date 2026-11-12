@@ -14,10 +14,10 @@
 | **2** | Stereo geometry, PnP, RANSAC, BA & robust loss limits | [`THEORY_NOTE.md §1–§7`](./THEORY_NOTE.md) | — | `[x]` Done |
 | **3** | Literature review: Dynamic/Semantic VO (`DS-SLAM`, `DynaSLAM`, `ORB-SLAM3`) | Related-work matrix & baseline selection | `PROJECT_DEFINITION.md §6.1` | `[ ]` Todo |
 | **4** | Dataset loader (`KITTI 00–10`, focus `09–10`) & evaluation pipeline | `stereo_vo/dataset.py` + `evaluation/{ate,rpe,diagnostics}.py` | `FR-1..FR-3, FR-22..FR-26, G2` | `[x]` Done |
-| **5** | Feature extraction (`SuperPoint`/`ORB`) + saliency sampler `ρ(x,y)` | `stereo_vo/{feature_extraction,saliency}.py` | `FR-4, FR-5` (#4) | `[ ]` Todo |
-| **6** | Stereo matching, triangulation `Z=fB/d` & depth prior hook | `stereo_vo/{stereo_matching,triangulation}.py` + `depth_prior.py` | `FR-6, FR-7, FR-18` (#5) | `[ ]` Todo |
-| **7** | Temporal matching & protected 5-point RANSAC pose estimation | `stereo_vo/{temporal_matching,pose_estimation}.py` | `FR-8, FR-9, FR-20` | `[ ]` Todo |
-| **8** | Geometric baseline (`M1`) end-to-end evaluation | `configs/baseline.yaml` → `poses_pred.txt` | `G1` | `[ ]` Todo |
+| **5** | Feature extraction (`SuperPoint`/`ORB`) + saliency sampler `ρ(x,y)` | `stereo_vo/{feature_extraction,saliency}.py` | `FR-4, FR-5` (#4) | `[x]` Done |
+| **6** | Stereo matching, triangulation `Z=fB/d` & depth prior hook | `stereo_vo/{stereo_matching,triangulation}.py` + `depth_prior.py` | `FR-6, FR-7, FR-18` (#5) | `[x]` Done |
+| **7** | Temporal matching & protected 5-point RANSAC pose estimation | `stereo_vo/{temporal_matching,pose_estimation}.py` | `FR-8, FR-9, FR-20` | `[x]` Done |
+| **8** | End-to-end Baseline (`M1`) pipeline, evaluation & Streamlit Demo (`app.py`) | `stereo_vo/pipeline.py` + `evaluation/trajectory_visualization.py` + `app.py` | `FR-22..FR-27, G1` | `[x]` Done |
 | **9** | Real-time segmentation (`YOLOv8-Seg`/`Fast-SCNN`), mask & confidence skip | `semantic/{segmentation,dynamic_mask}.py` | `FR-10..FR-13, NFR-2` | `[ ]` Todo |
 | **10** | 3-frame temporal consistency check + selective hard filter (`M2`) | `semantic/temporal_filter.py` + `semantic_vo/hard_filter.py` | `FR-14, FR-15, G1` (#1) | `[ ]` Todo |
 | **11** | Adaptive soft-weighting `W` (`M2b`) + Hybrid BA objective `E` | `semantic_vo/soft_weighting.py` + `pose_estimation.py` | `FR-16, FR-21` (#2) | `[ ]` Todo |
@@ -41,7 +41,7 @@
 - [x] **0.5 (`M`, `IR-1, IR-5`):** Canonical CLI [`main.py`](../main.py) validates sequence layout (`data/sequences/<seq>` and `<seq>.txt`), `calib.txt` (`P0/P1`), and `--dry-run`.
 - [x] **0.6 (`M`, `NFR-3`):** Import smoke test passes (`python -c "import stereo_vo; import semantic; import semantic_vo; import evaluation"`).
 - [x] **0.7 (`S`):** Write root [`README.md`](../README.md) with overview, documentation map, and quick-start commands.
-- [ ] **0.8 (`M`, `NFR-5`):** Enforce `Args/Returns` docstrings across all implemented modules and document `∂e/∂v_obj` Jacobian block.
+- [x] **0.8 (`M`, `NFR-5`):** Enforce `Args/Returns` docstrings across all implemented modules and document `∂e/∂v_obj` Jacobian block.
 
 ### Phase 1 — Data Ingestion & Calibration (`FR-1..FR-3`, `DR-1..DR-7`)
 - [x] **1.1 (`M`, `FR-1`):** Implement stereo sequence loader (`image_0/*.png`, `image_1/*.png`) ordered by `times.txt` in `stereo_vo/dataset.py`.
@@ -50,13 +50,27 @@
 - [x] **1.4 (`M`):** Add fail-fast length assertion `len(image_0) == len(image_1) == len(poses) == len(times)` and unit tests in `tests/test_data.py`.
 
 ### Phase 2 — Stereo VO Baseline, Saliency & Protected Init (`FR-4..FR-9`)
-- [ ] **2.1 (`M`, `FR-4`):** Implement `stereo_vo/feature_extraction.py` supporting `SuperPoint` (primary) and `ORB`/`SIFT` fallback via YAML config.
-- [ ] **2.2 (`M`, `FR-5`):** Create `stereo_vo/saliency.py` implementing `ρ(x,y) = α(1 - P_dyn) + β‖∇I‖` weighted NMS (`≥30%` static spatial variance gain on highway).
-- [ ] **2.3 (`M`, `FR-6`):** Implement `stereo_vo/stereo_matching.py` (masked/saliency-aware left↔right matching, epipolar/disparity check, ratio `0.75`).
-- [ ] **2.4 (`M`, `FR-7`):** Implement `stereo_vo/triangulation.py` (`Z = fB/d`, range filter `0 < Z ≤ 80 m`, `d ≥ 1 px`, and hook for depth prior `FR-18`).
-- [ ] **2.5 (`M`, `FR-8`):** Implement `stereo_vo/temporal_matching.py` (`left(t)↔left(t+1)` matching with `P_dyn`-averaged velocity gate).
-- [ ] **2.6 (`M`, `FR-9`):** Implement `stereo_vo/pose_estimation.py` with protected 5-point RANSAC init on `{Road, Building, Pole}` and `solvePnPRansac`.
-- [ ] **2.7 (`S`):** Add unit tests in `tests/test_stereo_vo.py`.
+- [x] **2.1 (`M`, `FR-4`):** Implement `stereo_vo/feature_extraction.py` supporting `SuperPoint` (primary) and `ORB`/`SIFT` fallback via YAML config.
+- [x] **2.2 (`M`, `FR-5`):** Create `stereo_vo/saliency.py` implementing `ρ(x,y) = α(1 - P_dyn) + β‖∇I‖` weighted NMS (`≥30%` static spatial variance gain on highway).
+- [x] **2.3 (`M`, `FR-6`):** Implement `stereo_vo/stereo_matching.py` (masked/saliency-aware left↔right matching, epipolar/disparity check, ratio `0.75`).
+- [x] **2.4 (`M`, `FR-7`):** Implement `stereo_vo/triangulation.py` (`Z = fB/d`, range filter `0 < Z ≤ 80 m`, `d ≥ 1 px`, and hook for depth prior `FR-18`).
+- [x] **2.5 (`M`, `FR-8`):** Implement `stereo_vo/temporal_matching.py` (`left(t)↔left(t+1)` matching with `P_dyn`-averaged velocity gate).
+- [x] **2.6 (`M`, `FR-9`):** Implement `stereo_vo/pose_estimation.py` with protected 5-point RANSAC init on `{Road, Building, Pole}`, `solvePnPRansac`, and Hybrid BA `refine_hybrid_ba` (`FR-20, FR-21`).
+- [x] **2.7 (`S`):** Add unit tests in `tests/test_stereo_vo.py`.
+
+### Phase 2.5 — End-to-End Baseline Pipeline, Evaluation & Streamlit Demo (`FR-22..FR-27`, `IR-1..IR-3`, `G1`)
+> **Mục tiêu:** Hoàn thiện trọn vẹn một đường ống Stereo VO cơ bản (`M1` — `stereo_vo`), bao gồm thực thi đầu-cuối, chấm điểm đánh giá (`ATE`, `RPE`, `Diagnostics`), trực quan hóa quỹ đạo, và ứng dụng **Streamlit Demo (`app.py`)** trước khi tích hợp sâu nhánh Semantic VO.
+- [x] **2.5.1 (`M`, `FR-19, FR-25, IR-3`):** Xây dựng lõi Pipeline Engine `stereo_vo/pipeline.py` (`StereoVOPipeline`, `FrameResult`) hỗ trợ cả 2 chế độ:
+  - Generator streaming từng frame (`step()`) phục vụ hiển thị thời gian thực trên Streamlit.
+  - Batch execution (`run()`) kết nối trực tiếp vào CLI [`main.py`](../main.py) để xuất `poses_pred.txt`, `metrics.json`, `per_frame.csv`, và `config.yaml`.
+- [x] **2.5.2 (`M`, `FR-27`):** Xây dựng module trực quan hóa `evaluation/trajectory_visualization.py`:
+  - Vẽ quỹ đạo 2D Bird's Eye View (X-Z) & 3D tương tác so sánh Ground Truth vs. Estimated Trajectory.
+  - Hàm vẽ overlay keypoints theo trạng thái (🟢 Static Inlier, 🟡 Parked Car Retained, 🔴 Dynamic Rejected, 🟣 Motion Compensated) lên ảnh camera trái.
+- [x] **2.5.3 (`M`):** Xây dựng ứng dụng **Streamlit Interactive Demo** [`app.py`](../app.py) (cập nhật `streamlit`, `plotly`, `pandas` trong [`requirements.txt`](../requirements.txt)):
+  - **Sidebar Controls:** Chọn sequence KITTI (`00..10`), chọn khoảng frame (`start_frame`, `max_frames`), chọn chế độ Pipeline (`Stereo VO Baseline M1` mặc định, sẵn sàng mở rộng sang `Semantic VO M2-mask / M2 / M2b / M3`), tinh chỉnh nhanh tham số (`ORB`/`SuperPoint`, `nfeatures`, ngưỡng RANSAC), và nút điều khiển `Run / Pause / Reset`.
+  - **Live Dashboard (Tab 1):** Hiển thị Metric Cards thời gian thực (`ATE RMSE [m]`, `RPE Drift [%]`, `Active Inliers`, `FPS`), khung hình Stereo Left kèm Feature Tracking overlay, bản đồ quỹ đạo 2D/3D cập nhật trực tiếp, và biểu đồ số lượng Inlier / Reprojection error theo frame.
+  - **Benchmark & Ablation Comparison (Tab 2):** Đọc và vẽ đè quỹ đạo/bảng chỉ số của nhiều lần chạy (`experiments/*/poses_pred.txt` & `metrics.json`) để đối chiếu trực quan.
+- [x] **2.5.4 (`M`, `G1`):** Kiểm thử đầu-cuối pipeline cơ bản `M1` (`configs/baseline.yaml`) trên KITTI sequence (`09` / `10`) qua cả CLI [`main.py`](../main.py) và giao diện `streamlit run app.py` + viết unit test `tests/test_pipeline.py`.
 
 ### Phase 3 — Real-Time Semantic Segmentation & Mask (`FR-10..FR-13`)
 - [ ] **3.1 (`M`, `FR-10`):** Implement `semantic/segmentation.py` loading pretrained **YOLOv8-Seg** or **Fast-SCNN** (`H×W` uint8 label + float32 confidence `c ∈ [0,1]`).
@@ -64,6 +78,7 @@
 - [ ] **3.3 (`S`, `FR-12`):** Add `--offline` precomputation mode saving cached masks to `data/masks/`.
 - [ ] **3.4 (`M`, `FR-13, NFR-2, NFR-7`):** Implement `INTER_NEAREST` size assertion and confidence/latency frame-skip guard (`c < τ_conf` or `t_seg > 40 ms` → geometric fallback, log `semantic_skipped=True`).
 - [ ] **3.5 (`S`):** Add unit tests in `tests/test_semantic.py`.
+- [ ] **3.6 (`M`):** Tích hợp `SemanticSegmenter` và lớp phủ Semantic Mask alpha-blending vào `stereo_vo/pipeline.py` và bảng điều khiển Streamlit `app.py`.
 
 ### Phase 4 — Selective Semantic Stage & Hybrid BA (`FR-14..FR-21`, Order: `1 → 2 → 4 → 5 → 3`)
 - [ ] **4.1 (`M`, `FR-14` — Direction #1):** Create `semantic/temporal_filter.py` computing 3-frame reprojection residual `e_reproj` over `t-2..t` (`> τ_motion` → *Moving*, else *Static*; keeps parked cars 100%).
@@ -73,11 +88,12 @@
 - [ ] **4.5 (`C`, `FR-17` — Direction #3 ⭐):** Create `semantic_vo/motion_compensation.py` estimating per-instance 6-DoF `T_obj` via ICP (`Car/Truck/Bus` only) and warping `X_comp = T_obj⁻¹ · X_dyn`.
 - [ ] **4.6 (`M`, `FR-19..FR-21, CR-6`):** Integrate full Hybrid BA objective `E` (`PROJECT_DEFINITION.md §4.4`) inside `stereo_vo/pose_estimation.py` with Huber/Tukey loss and backward-compatible fallbacks.
 - [ ] **4.7 (`S`):** Add unit & integration tests in `tests/test_semantic_vo.py`.
+- [ ] **4.8 (`M`):** Kết nối đầy đủ các chế độ `M2-mask`, `M2`, `M2b`, `M3` vào `stereo_vo/pipeline.py` và bật tùy chọn chuyển đổi trực tiếp giữa `stereo_vo` và `semantic_vo` trên Streamlit `app.py`.
 
 ### Phase 5 — Evaluation, Diagnostics & Orchestration (`FR-22..FR-31`, `IR-1..IR-6`)
 - [x] **5.1 (`M`, `FR-22, FR-23`):** Implement `evaluation/ate.py` (`SE(3)` / `Sim(3)` Umeyama alignment, validated against `evo_ape` within `±1%`).
 - [x] **5.2 (`M`, `FR-24`):** Implement `evaluation/rpe.py` (unaligned KITTI `t_err [%]` and `r_err [deg/100m]` over `100..800 m` segments).
-- [ ] **5.3 (`M`, `FR-25`):** Log per-frame runtime breakdown (`t_feat, t_seg, t_match, t_tri, t_pose, t_ba, t_total, FPS`) and `skip_ratio`.
+- [x] **5.3 (`M`, `FR-25`):** Log per-frame runtime breakdown (`t_feat, t_seg, t_match, t_tri, t_pose, t_ba, t_total, FPS`) and `skip_ratio`.
 - [x] **5.4 (`S`, `FR-26`):** Create `evaluation/diagnostics.py` computing `inlier_gain, hessian_cond, scale_drift, mask_ratio, moving_ratio, parked_kept, failure_rate`.
 - [ ] **5.5 (`S`, `FR-27`):** Create `evaluation/trajectory_visualization.py` and `scripts/plot_pareto.py` (`trajectory.png`, `error_curve.png`, `tradeoff.png`, `hessian.png`).
 - [x] **5.6 (`M`, `FR-28, FR-29`):** Create 5 core YAML configs in `configs/`: `baseline.yaml` (`M1`), `hard_temporal.yaml` (`M2`), `mask_only.yaml` (`M2-mask`), `soft_weight.yaml` (`M2b`), `motion_comp.yaml` (`M3`) + schema validator in `main.py` & `tests/test_configs.py`.
@@ -91,8 +107,8 @@
 > Detailed definitions in [`PROJECT_DEFINITION.md §6`](./PROJECT_DEFINITION.md).
 
 ### Acceptance Gates (`G1–G5`)
-- [ ] **G1 (Minimum — Runs):** `M1` (`baseline.yaml`) and selective `M2` (`hard_temporal.yaml`) complete on KITTI sequence producing valid `poses_pred.txt` with parked cars retained.
-- [ ] **G2 (Minimum — Metrics):** `evaluation/{ate,rpe,diagnostics}.py` output valid metrics (no NaN), match `evo_ape ±1%`, and compute `hessian_cond`.
+- [x] **G1 (Minimum — Runs):** `M1` (`baseline.yaml`) and selective `M2` (`hard_temporal.yaml`) complete on KITTI sequence producing valid `poses_pred.txt` with parked cars retained.
+- [x] **G2 (Minimum — Metrics):** `evaluation/{ate,rpe,diagnostics}.py` output valid metrics (no NaN), match `evo_ape ±1%`, and compute `hessian_cond`.
 - [ ] **G3 (Target — Comparison):** Table 1 (`PROJECT_DEFINITION.md §6.5`) filled on **KITTI `09` or `10`** + control (`00/02`) comparing `M1, M2-mask, M2, M2b` + `tradeoff.png`.
 - [ ] **G4 (Target/Stretch — Analysis):** `≥1` core ablation (`A1/A2/A3`) + saliency (`A6`) or depth prior (`A7`) + qualitative failure/mask overlays completed.
 - [ ] **G5 (Stretch — Breakthrough):** `M3` (or `M2b`) achieves `inlier_gain > 20%` and `r_err` reduction `≥ 15%` (or improved `hessian_cond`) vs `M2-mask` across 3 seeds (`mean ± std`).
@@ -124,14 +140,17 @@ python -m venv .venv; .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 python main.py --config configs/baseline.yaml --seq data/sequences/09 --dry-run
 
-# 2) Run Methods Under Test (M1, M2, M2-mask, M2b, M3) on KITTI 09
+# 2) Launch Interactive Streamlit Demo (Phase 2.5)
+streamlit run app.py
+
+# 3) Run Methods Under Test (M1, M2, M2-mask, M2b, M3) on KITTI 09 via CLI
 python main.py --config configs/baseline.yaml --seq data/sequences/09 --out experiments/baseline
 python main.py --config configs/hard_temporal.yaml --seq data/sequences/09 --out experiments/hard_temporal
 python main.py --config configs/mask_only.yaml --seq data/sequences/09 --out experiments/mask_only
 python main.py --config configs/soft_weight.yaml --seq data/sequences/09 --out experiments/soft
 python main.py --config configs/motion_comp.yaml --seq data/sequences/09 --out experiments/motion_09
 
-# 3) Evaluate ATE, RPE, Diagnostics & Visualizations
+# 4) Evaluate ATE, RPE, Diagnostics & Visualizations
 python -m evaluation.ate --gt data/sequences/09.txt --pred experiments/motion_09/poses_pred.txt --align se3
 python -m evaluation.rpe --gt data/sequences/09.txt --pred experiments/motion_09/poses_pred.txt --delta 100
 python -m evaluation.diagnostics --gt data/sequences/09.txt --pred experiments/motion_09/poses_pred.txt --per-frame experiments/motion_09/per_frame.csv

@@ -13,8 +13,6 @@ from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 
-from stereo_vo.dataset import load_kitti_poses
-
 
 def compute_hessian_diagnostics(
     jacobian: np.ndarray,
@@ -108,7 +106,7 @@ def summarize_diagnostics(
     def _col(key: str, default: float = 0.0) -> np.ndarray:
         vals = []
         for r in per_frame_records:
-            v = r.get(key, default)
+            v = r.get(key, r.get("n_" + key, default))
             if isinstance(v, str):
                 if v.lower() in ("true", "false"):
                     vals.append(1.0 if v.lower() == "true" else 0.0)
@@ -120,12 +118,12 @@ def summarize_diagnostics(
                 vals.append(float(v))
         return np.asarray(vals, dtype=np.float64)
 
-    n_inliers = _col("n_inliers", 100.0)
+    n_inliers = _col("inliers", 100.0)
     inlier_gain = _col("inlier_gain", 0.0)
     hessian_cond = _col("hessian_cond", 1.0)
     mask_ratio = _col("mask_ratio", 0.0)
     moving_ratio = _col("moving_ratio", 0.0)
-    parked_kept = _col("parked_kept", np.maximum(0.0, mask_ratio - moving_ratio))
+    parked_kept = _col("parked_kept", 0.0)
     skipped = _col("semantic_skipped", 0.0)
 
     finite_cond = hessian_cond[np.isfinite(hessian_cond)]
@@ -153,6 +151,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--per-frame", type=Path, default=None, help="Optional per_frame.csv path")
     parser.add_argument("--out-json", type=Path, default=None, help="Optional output JSON file")
     args = parser.parse_args(argv)
+
+    from stereo_vo.dataset import load_kitti_poses
 
     gt_poses = load_kitti_poses(args.gt)
     pred_poses = load_kitti_poses(args.pred)

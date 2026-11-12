@@ -362,9 +362,7 @@ def main(argv=None) -> int:
     if any(v != "ok" for v in imports.values()):
         print("[WARN] One or more modules failed to import — check __init__.py scaffolds (Task 0 allows empty scaffolds)")
 
-    # 5) Task 0 stub for pipeline
-    # If stereo_vo modules are still 0 B scaffolds, we stop here with success for Task 0.
-    # Full VO (FR-4..FR-21) is implemented in Tasks 3-5; see docs/TASK.md §3-§5.
+    # 5) Task 0 stub / dry-run check
     scaffold_markers = [
         Path("stereo_vo/feature_extraction.py"),
         Path("stereo_vo/pose_estimation.py"),
@@ -375,19 +373,45 @@ def main(argv=None) -> int:
     if scaffold_empty >= 2 or args.dry_run:
         print("")
         print("--- Task 0 status: hygiene validated ---")
-        print(f"Scaffold files empty: {scaffold_empty}/{len(scaffold_markers)} (expected before Task 3)")
-        print("Pipeline (FR-4..FR-21) not yet implemented — see docs/TASK.md §3-§6.")
-        print("Next: create configs/*.yaml (FR-28) and implement stereo_vo/* for Task 3.")
-        print("")
-        print(f"To run full VO when ready: python main.py --config {args.config} --seq {args.seq} --out {args.out}")
+        print(f"Scaffold files empty: {scaffold_empty}/{len(scaffold_markers)}")
+        print(f"To run full VO: python main.py --config {args.config} --seq {args.seq} --out {args.out}")
         if info.get("errors"):
-            print("[ERROR] Data validation has errors — fix before Task 2.", file=sys.stderr)
+            print("[ERROR] Data validation has errors — fix before running.", file=sys.stderr)
             return 2
         return 0
 
-    # Placeholder for future full pipeline
-    print("[INFO] Pipeline would run here (Tasks 3-5 not yet implemented).")
-    print(f"[INFO] Would write to {args.out} / poses_pred.txt per IR-3")
+    if info.get("errors"):
+        print("[ERROR] Cannot run pipeline due to sequence validation errors.", file=sys.stderr)
+        return 2
+
+    # 6) Execute End-to-End Stereo VO Pipeline (Phase 2.5.1, FR-19, IR-3)
+    from stereo_vo.dataset import KittiStereoSequence
+    from stereo_vo.pipeline import StereoVOPipeline
+
+    seq_dir = args.seq.resolve()
+    if info.get("layout") == "kitti_root":
+        seq_dir = seq_dir / "sequences" / "00"
+
+    sequence = KittiStereoSequence(seq_dir)
+    start_f, end_f = _parse_frames(args.frames, len(sequence))
+    print(f"[RUN] Running {cfg.get('method', 'VO')} on {seq_dir.name} frames [{start_f}:{end_f}) ...")
+
+    pipeline = StereoVOPipeline(
+        sequence=sequence,
+        cfg=cfg,
+        start_frame=start_f,
+        end_frame=end_f,
+        offline_masks_dir=args.offline_masks,
+        no_compensation=args.no_compensation,
+    )
+    summary = pipeline.run(output_dir=args.out)
+
+    ate_rmse = summary.metrics.get("ate", {}).get("rmse")
+    rpe_terr = summary.metrics.get("rpe", {}).get("t_err")
+    mean_fps = summary.metrics.get("runtime", {}).get("mean_fps", 0.0)
+    print(f"[DONE] Saved {len(summary.poses_pred)} poses to {args.out / 'poses_pred.txt'}")
+    if ate_rmse is not None:
+        print(f"  ATE RMSE: {ate_rmse:.4f} m | RPE t_err: {rpe_terr:.3f} % | Mean FPS: {mean_fps:.1f}")
     return 0
 
 

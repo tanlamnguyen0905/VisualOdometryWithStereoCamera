@@ -1,45 +1,12 @@
-# Requirements — Semantic-Aware Robust Stereo Visual Odometry
-# Source: docs/PROJECT_DEFINITION.md §3.2 & §5 (v0.2.0)
-# Python 3.10+  |  CUDA optional (torch cu118) — see NFR-2, FR-13
-# Install: pip install -r requirements.txt
-# Update versions with: pip freeze | grep -E "torch|opencv|numpy|scipy|ultralytics|pyyaml"
-
-# --- Core ---
-numpy==2.5.1
-scipy==1.18.0
-opencv-python==5.0.0.93          # cv2 — feature, matching, solvePnPRansac
-opencv-python-headless==5.0.0.93 # headless for servers (keep in sync with opencv-python)
-PyYAML==6.0.3                     # configs/*.yaml  (IR-2, FR-28)
-
-# --- Deep Learning / Segmentation (FR-10, FR-13) ---
-torch==2.7.1+cu118                # PyTorch — keep cu118/cu121 in sync with torchvision
+torch==2.7.1+cu118
 torchvision==0.22.1+cu118
-ultralytics==8.4.104              # YOLOv8-Seg (primary, expert #1) — includes ultralytics-thop
-ultralytics-thop==2.0.20
-
-# --- Geometry / BA (FR-6, FR-20, FR-17) ---
-# open3d for ICP 6-DoF per-object warp (semantic_vo/motion_compensation.py)
-# Not installed in CI by default; enable when running M3.
-# open3d>=0.17.0
-# kornia / SuperPoint fallback (FR-4) — optional, install if using SuperPoint
-# kornia>=0.7.0
-# superpoint via torch.hub or kornia.feature.SuperPoint — no pip pin yet
-
-# --- Visualization / Logging (FR-27, docs/PROJECT_DEFINITION.md §6.7) ---
-matplotlib==3.11.1
-# open3d>=0.17.0  # also for 3D trajectory.html when available
-
-# --- Data / Config ---
-# KITTI loader uses only numpy/cv2/yaml — no extra dep
-
-# --- Quality / Testing (NFR-1, NFR-4) ---
-pytest==9.1.1
-pytest-cov                      # optional: coverage for tests/test_*.py
-ruff                            # optional: lint (NFR-4 config-driven check)
-# pydocstyle                    # optional: NFR-5 docstring check
-
-# Notes:
-# - For CPU-only machines: replace torch/torchvision with CPU wheels:
-#     pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-# - For offline masks (FR-12): ultralytics not needed at VO runtime if data/masks/*.png precomputed.
-# - Keep --extra-index-url https://download.pytorch.org/whl/cu118 when using CUDA.
+numpy>=1.26.0
+scipy==1.18.1
+opencv-python>=4.9.0
+matplotlib>=3.8.0
+PyYAML>=6.0.1
+streamlit>=1.35.0
+plotly>=5.22.0
+pandas>=2.2.0
+ultralytics>=8.2.0
+pytest==9.2.0

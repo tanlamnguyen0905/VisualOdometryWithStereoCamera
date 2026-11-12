@@ -12,8 +12,6 @@ from typing import Any, Sequence, Tuple
 
 import numpy as np
 
-from stereo_vo.dataset import load_kitti_poses
-
 KITTI_SEGMENT_LENGTHS: Tuple[float, ...] = (100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0)
 
 
@@ -176,6 +174,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--out-json", type=Path, default=None, help="Optional output JSON file")
     args = parser.parse_args(argv)
+
+    from stereo_vo.dataset import load_kitti_poses
 
     gt_poses = load_kitti_poses(args.gt)
     pred_poses = load_kitti_poses(args.pred)

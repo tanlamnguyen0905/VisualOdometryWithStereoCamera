@@ -1,0 +1,136 @@
+"""Unit & integration tests for Phase 2.5 End-to-End Baseline Pipeline & Visualization.
+
+Verifies:
+- 2.5.1: `StereoVOPipeline.step()` generator streaming and `StereoVOPipeline.run()` batch export
+  (`poses_pred.txt`, `metrics.json`, `per_frame.csv`, `config.yaml`).
+- 2.5.2: `render_feature_overlay` and `align_poses_for_plot` in `evaluation/trajectory_visualization.py`.
+- 2.5.4: Real 5-frame smoke run on `data/sequences/09` (if present in workspace).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from evaluation.trajectory_visualization import align_poses_for_plot, render_feature_overlay
+from main import load_config
+from stereo_vo.dataset import KittiStereoSequence, StereoCalibration, StereoFramePair
+from stereo_vo.pipeline import (
+    KP_GEOMETRIC_OUTLIER,
+    KP_STATIC_INLIER,
+    StereoVOPipeline,
+)
+
+
+class _DummySequence:
+    """Lightweight synthetic stereo sequence for deterministic unit testing."""
+
+    def __init__(self, num_frames: int = 4) -> None:
+        P0 = np.array(
+            [
+                [700.0, 0.0, 160.0, 0.0],
+                [0.0, 700.0, 120.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        P1 = np.array(
+            [
+                [700.0, 0.0, 160.0, -378.0],
+                [0.0, 700.0, 120.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        self.calib = StereoCalibration(
+            P0=P0,
+            P1=P1,
+            P2=None,
+            P3=None,
+            K=P0[:, :3].copy(),
+            f=700.0,
+            fy=700.0,
+            cx=160.0,
+            cy=120.0,
+            baseline=0.54,
+        )
+        self.num_frames = num_frames
+        self.poses_gt = np.repeat(np.eye(4, dtype=np.float64)[None, :, :], num_frames, axis=0)
+        for i in range(num_frames):
+            self.poses_gt[i, 2, 3] = float(i) * 0.5
+
+        rng = np.random.default_rng(123)
+        self._base_img = rng.integers(30, 220, size=(240, 320), dtype=np.uint8)
+
+    def __len__(self) -> int:
+        return self.num_frames
+
+    def __getitem__(self, idx: int) -> StereoFramePair:
+        img_l = np.roll(self._base_img, shift=idx * 2, axis=1)
+        img_r = np.roll(img_l, shift=-12, axis=1)
+        return StereoFramePair(
+            index=idx,
+            timestamp=float(idx) * 0.1,
+            left_img=img_l,
+            right_img=img_r,
+            gt_pose=self.poses_gt[idx],
+        )
+
+
+def test_pipeline_step_and_run_artifacts(tmp_path: Path) -> None:
+    """2.5.1: Verify StereoVOPipeline.run() exports poses_pred.txt, metrics.json, per_frame.csv, config.yaml."""
+    seq = _DummySequence(num_frames=4)
+    cfg = load_config(Path("configs/baseline.yaml"))
+
+    pipeline = StereoVOPipeline(sequence=seq, cfg=cfg, start_frame=0, end_frame=4)  # type: ignore[arg-type]
+    summary = pipeline.run(output_dir=tmp_path)
+
+    assert summary.poses_pred.shape == (4, 4, 4)
+    assert len(summary.per_frame_records) == 4
+    assert (tmp_path / "poses_pred.txt").exists()
+    assert (tmp_path / "metrics.json").exists()
+    assert (tmp_path / "per_frame.csv").exists()
+    assert (tmp_path / "config.yaml").exists()
+
+
+def test_render_feature_overlay_and_align() -> None:
+    """2.5.2: Verify render_feature_overlay produces valid RGB uint8 image and align_poses_for_plot works."""
+    gray = np.full((100, 150), 128, dtype=np.uint8)
+    pts_curr = np.array([[30.0, 40.0], [60.0, 50.0]], dtype=np.float64)
+    pts_prev = pts_curr - 2.0
+    status = np.array([KP_STATIC_INLIER, KP_GEOMETRIC_OUTLIER], dtype=np.int32)
+
+    rgb = render_feature_overlay(
+        image_left=gray,
+        pts_2d_matched=pts_curr,
+        kp_status=status,
+        pts_2d_prev=pts_prev,
+        show_trails=True,
+    )
+    assert rgb.shape == (100, 150, 3)
+    assert rgb.dtype == np.uint8
+
+    poses = np.repeat(np.eye(4, dtype=np.float64)[None, :, :], 5, axis=0)
+    for i in range(5):
+        poses[i, 2, 3] = float(i)
+    pred_xyz, gt_xyz = align_poses_for_plot(poses, poses, align="se3")
+    assert pred_xyz.shape == (5, 3)
+    assert gt_xyz is not None and np.allclose(pred_xyz, gt_xyz)
+
+
+@pytest.mark.skipif(
+    not Path("data/sequences/09/image_0").exists(),
+    reason="KITTI sequence 09 not present in data/sequences/09",
+)
+def test_real_kitti_09_short_slice(tmp_path: Path) -> None:
+    """2.5.4: Smoke test M1 baseline on 5 frames of real KITTI sequence 09."""
+    seq = KittiStereoSequence(Path("data/sequences/09"))
+    cfg = load_config(Path("configs/baseline.yaml"))
+    pipeline = StereoVOPipeline(sequence=seq, cfg=cfg, start_frame=0, end_frame=5)
+    summary = pipeline.run(output_dir=tmp_path)
+
+    assert len(summary.poses_pred) == 5
+    assert "rmse" in summary.metrics["ate"]
+    assert np.isfinite(summary.metrics["ate"]["rmse"])

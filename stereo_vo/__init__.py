@@ -19,6 +19,7 @@ from stereo_vo.dataset import (
     save_kitti_poses,
 )
 from stereo_vo.feature_extraction import extract
+from stereo_vo.pipeline import FrameResult, PipelineRunSummary, StereoVOPipeline
 from stereo_vo.pose_estimation import estimate, project_points, refine_hybrid_ba
 from stereo_vo.saliency import compute_gradient_magnitude, rho, saliency_weighted_nms
 from stereo_vo.stereo_matching import match_stereo
@@ -26,9 +27,12 @@ from stereo_vo.temporal_matching import match_temporal
 from stereo_vo.triangulation import triangulate_stereo
 
 __all__ = [
+    "FrameResult",
     "KittiStereoSequence",
+    "PipelineRunSummary",
     "StereoCalibration",
     "StereoFramePair",
+    "StereoVOPipeline",
     "compute_gradient_magnitude",
     "estimate",
     "extract",
