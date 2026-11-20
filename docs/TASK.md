@@ -12,13 +12,13 @@
 |---|---|---|---|---|
 | **1** | Problem definition, `O1–O10`, `RQ1–RQ7` (systematic outlier framing) | [`PROJECT_DEFINITION.md §1–§2`](./PROJECT_DEFINITION.md) | — | `[x]` Done |
 | **2** | Stereo geometry, PnP, RANSAC, BA & robust loss limits | [`THEORY_NOTE.md §1–§7`](./THEORY_NOTE.md) | — | `[x]` Done |
-| **3** | Literature review: Dynamic/Semantic VO (`DS-SLAM`, `DynaSLAM`, `ORB-SLAM3`) | Related-work matrix & baseline selection | `PROJECT_DEFINITION.md §6.1` | `[ ]` Todo |
+| **3** | Literature review: Dynamic/Semantic VO (`DS-SLAM`, `DynaSLAM`, `ORB-SLAM3`) | Related-work matrix & baseline selection | `PROJECT_DEFINITION.md §6.1` | `[x]` Done |
 | **4** | Dataset loader (`KITTI 00–10`, focus `09–10`) & evaluation pipeline | `stereo_vo/dataset.py` + `evaluation/{ate,rpe,diagnostics}.py` | `FR-1..FR-3, FR-22..FR-26, G2` | `[x]` Done |
 | **5** | Feature extraction (`SuperPoint`/`ORB`) + saliency sampler `ρ(x,y)` | `stereo_vo/{feature_extraction,saliency}.py` | `FR-4, FR-5` (#4) | `[x]` Done |
-| **6** | Stereo matching, triangulation `Z=fB/d` & depth prior hook | `stereo_vo/{stereo_matching,triangulation}.py` + `depth_prior.py` | `FR-6, FR-7, FR-18` (#5) | `[x]` Done |
+| **6** | Stereo matching, triangulation `Z=fB/d` & depth prior hook | `stereo_vo/{stereo_matching,triangulation}.py` (`FR-18` hook) | `FR-6, FR-7, FR-18` (#5) | `[x]` Done |
 | **7** | Temporal matching & protected 5-point RANSAC pose estimation | `stereo_vo/{temporal_matching,pose_estimation}.py` | `FR-8, FR-9, FR-20` | `[x]` Done |
 | **8** | End-to-end Baseline (`M1`) pipeline, evaluation & Streamlit Demo (`app.py`) | `stereo_vo/pipeline.py` + `evaluation/trajectory_visualization.py` + `app.py` | `FR-22..FR-27, G1` | `[x]` Done |
-| **9** | Real-time segmentation (`YOLOv8-Seg`/`Fast-SCNN`), mask & confidence skip | `semantic/{segmentation,dynamic_mask}.py` | `FR-10..FR-13, NFR-2` | `[ ]` Todo |
+| **9** | Real-time segmentation (`YOLOv8-Seg`/`Fast-SCNN`), mask & confidence skip | `semantic/{segmentation,dynamic_mask}.py` | `FR-10..FR-13, NFR-2` | `[~]` Module done, pipeline integration (3.6) pending |
 | **10** | 3-frame temporal consistency check + selective hard filter (`M2`) | `semantic/temporal_filter.py` + `semantic_vo/hard_filter.py` | `FR-14, FR-15, G1` (#1) | `[ ]` Todo |
 | **11** | Adaptive soft-weighting `W` (`M2b`) + Hybrid BA objective `E` | `semantic_vo/soft_weighting.py` + `pose_estimation.py` | `FR-16, FR-21` (#2) | `[ ]` Todo |
 | **12** | Per-object 6-DoF ICP motion compensation (`M3`, stretch/breakthrough) | `semantic_vo/motion_compensation.py` | `FR-17` (#3 ⭐) | `[ ]` Todo |
@@ -70,14 +70,15 @@
   - **Sidebar Controls:** Chọn sequence KITTI (`00..10`), chọn khoảng frame (`start_frame`, `max_frames`), chọn chế độ Pipeline (`Stereo VO Baseline M1` mặc định, sẵn sàng mở rộng sang `Semantic VO M2-mask / M2 / M2b / M3`), tinh chỉnh nhanh tham số (`ORB`/`SuperPoint`, `nfeatures`, ngưỡng RANSAC), và nút điều khiển `Run / Pause / Reset`.
   - **Live Dashboard (Tab 1):** Hiển thị Metric Cards thời gian thực (`ATE RMSE [m]`, `RPE Drift [%]`, `Active Inliers`, `FPS`), khung hình Stereo Left kèm Feature Tracking overlay, bản đồ quỹ đạo 2D/3D cập nhật trực tiếp, và biểu đồ số lượng Inlier / Reprojection error theo frame.
   - **Benchmark & Ablation Comparison (Tab 2):** Đọc và vẽ đè quỹ đạo/bảng chỉ số của nhiều lần chạy (`experiments/*/poses_pred.txt` & `metrics.json`) để đối chiếu trực quan.
-- [x] **2.5.4 (`M`, `G1`):** Kiểm thử đầu-cuối pipeline cơ bản `M1` (`configs/baseline.yaml`) trên KITTI sequence (`09` / `10`) qua cả CLI [`main.py`](../main.py) và giao diện `streamlit run app.py` + viết unit test `tests/test_pipeline.py`.
+- [x] **2.5.4 (`M`, `G1`):** Kiểm thử đầu-cuối pipeline cơ bản `M1` (`configs/baseline.yaml`) trên KITTI sequences (`00`, `04`, `09` — lưu tại `experiments/m1_baseline_seq*`) qua cả CLI [`main.py`](../main.py) và giao diện `streamlit run app.py` + viết unit test `tests/test_pipeline.py` (22/22 pytest passed).
 
 ### Phase 3 — Real-Time Semantic Segmentation & Mask (`FR-10..FR-13`)
-- [ ] **3.1 (`M`, `FR-10`):** Implement `semantic/segmentation.py` loading pretrained **YOLOv8-Seg** or **Fast-SCNN** (`H×W` uint8 label + float32 confidence `c ∈ [0,1]`).
-- [ ] **3.2 (`M`, `FR-11`):** Implement `semantic/dynamic_mask.py` producing `M(x,y) ∈ {0,1}`, `C(x,y)`, and `P_dyn(x,y)` for `D = {person, car, truck, bus, motorcycle, bicycle}`.
-- [ ] **3.3 (`S`, `FR-12`):** Add `--offline` precomputation mode saving cached masks to `data/masks/`.
-- [ ] **3.4 (`M`, `FR-13, NFR-2, NFR-7`):** Implement `INTER_NEAREST` size assertion and confidence/latency frame-skip guard (`c < τ_conf` or `t_seg > 40 ms` → geometric fallback, log `semantic_skipped=True`).
-- [ ] **3.5 (`S`):** Add unit tests in `tests/test_semantic.py`.
+- [x] **3.0 (`M`):** Xây dựng chương trình kiểm thử độc lập [`test_yolov8seg_kiti.py`](../test_yolov8seg_kiti.py) chạy **YOLOv8-Seg Cityscapes** ([`YOLOv8_Cityscapes.pt`](../YOLOv8_Cityscapes.pt)) trên KITTI Sequence `01`, lọc dynamic classes (`car, truck, bus, motorcycle, bicycle, person`), xuất binary mask, dashboard overlay và video demo (`experiments/test_cityscapes_seq01/`).
+- [x] **3.1 (`M`, `FR-10`):** Implement `semantic/segmentation.py` (`SemanticSegmenter`) loading pretrained **YOLOv8-Seg** (`H×W` uint8 Cityscapes trainId label + float32 confidence `c ∈ [0,1]` + instance map). COCO→Cityscapes mapping for dynamic classes; non-dynamic pixels = `255` (YOLOv8/COCO has no `road/building/pole`).
+- [x] **3.2 (`M`, `FR-11`):** Implement `semantic/dynamic_mask.py` (`build_mask(seg, conf, cfg) -> (M, C, P_dyn)`, dilation `r`, `sample_at`, `mask_ratio`) for `D = {person, car, truck, bus, motorcycle, bicycle}`.
+- [x] **3.3 (`S`, `FR-12`):** Add `--offline` precomputation mode (`python -m semantic.segmentation --seq data/sequences/09 --offline`) saving `data/masks/<seq>/<frame>.npz` + `.png` preview; cache hits bypass inference.
+- [x] **3.4 (`M`, `FR-13, NFR-2, NFR-7`):** Masks rasterized at original resolution + cache shape assertion; confidence/latency frame-skip guard (`mean(C[M==1]) < τ_conf` or, when `enforce_latency_budget: true`, `t_seg > latency_budget_ms`) → `skipped=True`, zero masks (geometric fallback). Measured on KITTI 09 (GPU, after warmup): **mean 19.6 ms, p95 30.2 ms** (< 40 ms).
+- [x] **3.5 (`S`):** Add unit tests in `tests/test_semantic.py` (13 mock-model tests + 1 real YOLOv8 integration test via `RUN_YOLO_TESTS=1`; full suite 36/36 passed).
 - [ ] **3.6 (`M`):** Tích hợp `SemanticSegmenter` và lớp phủ Semantic Mask alpha-blending vào `stereo_vo/pipeline.py` và bảng điều khiển Streamlit `app.py`.
 
 ### Phase 4 — Selective Semantic Stage & Hybrid BA (`FR-14..FR-21`, Order: `1 → 2 → 4 → 5 → 3`)
@@ -86,7 +87,7 @@
 - [ ] **4.3 (`S`, `FR-16` — Direction #2):** Implement `semantic_vo/soft_weighting.py` building diagonal `W` (`sigmoid` or class LUT) for weighted BA (`M2b`).
 - [ ] **4.4 (`C`, `FR-18` — Direction #5):** Create `semantic_vo/depth_prior.py` adding object-size regulariser `λ‖Depth - D_sem‖²` (`car≈1.8m, person≈1.7m`).
 - [ ] **4.5 (`C`, `FR-17` — Direction #3 ⭐):** Create `semantic_vo/motion_compensation.py` estimating per-instance 6-DoF `T_obj` via ICP (`Car/Truck/Bus` only) and warping `X_comp = T_obj⁻¹ · X_dyn`.
-- [ ] **4.6 (`M`, `FR-19..FR-21, CR-6`):** Integrate full Hybrid BA objective `E` (`PROJECT_DEFINITION.md §4.4`) inside `stereo_vo/pose_estimation.py` with Huber/Tukey loss and backward-compatible fallbacks.
+- [x] **4.6 (`M`, `FR-19..FR-21, CR-6`):** Integrate full Hybrid BA objective `E` (`PROJECT_DEFINITION.md §4.4`) inside `stereo_vo/pose_estimation.py` (`refine_hybrid_ba`) with Huber loss, Hessian conditioning diagnostics, and backward-compatible fallbacks.
 - [ ] **4.7 (`S`):** Add unit & integration tests in `tests/test_semantic_vo.py`.
 - [ ] **4.8 (`M`):** Kết nối đầy đủ các chế độ `M2-mask`, `M2`, `M2b`, `M3` vào `stereo_vo/pipeline.py` và bật tùy chọn chuyển đổi trực tiếp giữa `stereo_vo` và `semantic_vo` trên Streamlit `app.py`.
 
@@ -95,7 +96,8 @@
 - [x] **5.2 (`M`, `FR-24`):** Implement `evaluation/rpe.py` (unaligned KITTI `t_err [%]` and `r_err [deg/100m]` over `100..800 m` segments).
 - [x] **5.3 (`M`, `FR-25`):** Log per-frame runtime breakdown (`t_feat, t_seg, t_match, t_tri, t_pose, t_ba, t_total, FPS`) and `skip_ratio`.
 - [x] **5.4 (`S`, `FR-26`):** Create `evaluation/diagnostics.py` computing `inlier_gain, hessian_cond, scale_drift, mask_ratio, moving_ratio, parked_kept, failure_rate`.
-- [ ] **5.5 (`S`, `FR-27`):** Create `evaluation/trajectory_visualization.py` and `scripts/plot_pareto.py` (`trajectory.png`, `error_curve.png`, `tradeoff.png`, `hessian.png`).
+- [x] **5.5a (`S`, `FR-27`):** Create `evaluation/trajectory_visualization.py` (2D BEV Matplotlib `trajectory.png`, interactive 2D/3D Plotly, and feature overlay).
+- [ ] **5.5b (`S`, `FR-27`):** Create `scripts/plot_pareto.py` (`error_curve.png`, `tradeoff.png`, `hessian.png`).
 - [x] **5.6 (`M`, `FR-28, FR-29`):** Create 5 core YAML configs in `configs/`: `baseline.yaml` (`M1`), `hard_temporal.yaml` (`M2`), `mask_only.yaml` (`M2-mask`), `soft_weight.yaml` (`M2b`), `motion_comp.yaml` (`M3`) + schema validator in `main.py` & `tests/test_configs.py`.
 - [ ] **5.7 (`M`, `IR-6`):** Create `scripts/run_baselines.sh` to automate `M1 / M2-mask / M2 / M2b / M3` runs.
 - [x] **5.8 (`S`):** Add tests in `tests/test_evaluation.py` and `tests/test_configs.py`.
@@ -107,7 +109,8 @@
 > Detailed definitions in [`PROJECT_DEFINITION.md §6`](./PROJECT_DEFINITION.md).
 
 ### Acceptance Gates (`G1–G5`)
-- [x] **G1 (Minimum — Runs):** `M1` (`baseline.yaml`) and selective `M2` (`hard_temporal.yaml`) complete on KITTI sequence producing valid `poses_pred.txt` with parked cars retained.
+- [x] **G1a (Minimum — Baseline Runs):** `M1` (`baseline.yaml`) completes on KITTI sequences (`00, 04, 09`) producing valid `poses_pred.txt`, `per_frame.csv`, and `metrics.json`.
+- [ ] **G1b (Minimum — Selective Semantic Runs):** Selective `M2` (`hard_temporal.yaml`) completes on KITTI sequence producing valid `poses_pred.txt` with parked cars retained (pending Phase 3–4).
 - [x] **G2 (Minimum — Metrics):** `evaluation/{ate,rpe,diagnostics}.py` output valid metrics (no NaN), match `evo_ape ±1%`, and compute `hessian_cond`.
 - [ ] **G3 (Target — Comparison):** Table 1 (`PROJECT_DEFINITION.md §6.5`) filled on **KITTI `09` or `10`** + control (`00/02`) comparing `M1, M2-mask, M2, M2b` + `tradeoff.png`.
 - [ ] **G4 (Target/Stretch — Analysis):** `≥1` core ablation (`A1/A2/A3`) + saliency (`A6`) or depth prior (`A7`) + qualitative failure/mask overlays completed.

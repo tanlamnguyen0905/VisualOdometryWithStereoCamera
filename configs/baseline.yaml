@@ -37,7 +37,7 @@ ransac:
 
 semantic:
   enabled: false
-  model: yolov8n-seg           # 'yolov8n-seg' | 'yolov8m-seg' | 'fast-scnn'
+  model: YOLOv8_Cityscapes.pt           # 'YOLOv8_Cityscapes.pt' | 'fast-scnn'
   classes:
     - person
     - car

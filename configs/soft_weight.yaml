@@ -38,7 +38,7 @@ ransac:
 
 semantic:
   enabled: true
-  model: yolov8n-seg
+  model: YOLOv8_Cityscapes.pt
   classes:
     - person
     - car
