@@ -11,14 +11,23 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import csv
+from datetime import datetime, timezone
+import hashlib
+import importlib.metadata
 import json
+import os
+import platform
 import queue
+import random
+import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional
 
+import cv2
 import numpy as np
 import yaml
 
@@ -38,6 +47,160 @@ KP_PARKED_CAR_RETAINED = 1
 KP_DYNAMIC_REJECTED = 2
 KP_MOTION_COMPENSATED = 3
 KP_GEOMETRIC_OUTLIER = 4
+
+_TRACKED_PACKAGES = (
+    "numpy",
+    "scipy",
+    "opencv-python",
+    "PyYAML",
+    "torch",
+    "torchvision",
+    "ultralytics",
+    "open3d",
+)
+
+
+def _seed_everything(seed: int) -> None:
+    """Fix deterministic RNG seeds across Python, NumPy, OpenCV, and PyTorch (`NFR-1`).
+
+    Args:
+        seed: Non-negative integer random seed.
+    """
+    seed_int = int(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed_int)
+    random.seed(seed_int)
+    np.random.seed(seed_int)
+    if hasattr(cv2, "setRNGSeed"):
+        cv2.setRNGSeed(seed_int)
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            torch_mod.manual_seed(seed_int)
+            if torch_mod.cuda.is_available():
+                torch_mod.cuda.manual_seed_all(seed_int)
+        except Exception:
+            pass
+
+
+def _get_git_commit() -> str:
+    """Return short Git HEAD commit hash, or `'unknown'` outside a Git repo."""
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+        return out.decode("utf-8").strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _collect_reproducibility_metadata(
+    cfg: Mapping[str, Any],
+    align_mode: str,
+) -> dict[str, Any]:
+    """Collect `FR-31` & `IR-3` reproducibility metadata for `metrics.json` and `run.log`.
+
+    Args:
+        cfg: Resolved pipeline configuration mapping.
+        align_mode: ATE alignment mode (`'none'`, `'se3'`, or `'sim3'`).
+
+    Returns:
+        Dictionary containing `git_commit`, `config_sha256`, `seed`, `aligned_with_scale`,
+        `timestamp_utc`, `hardware`, and `package_versions`.
+    """
+    clean_cfg = {k: v for k, v in cfg.items() if not str(k).startswith("_")}
+    cfg_sha = cfg.get("_sha256")
+    if not cfg_sha:
+        dumped = yaml.safe_dump(clean_cfg, sort_keys=True).encode("utf-8")
+        cfg_sha = hashlib.sha256(dumped).hexdigest()[:12]
+
+    cuda_available = False
+    gpu_name: Optional[str] = None
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            cuda_available = bool(torch_mod.cuda.is_available())
+            if cuda_available:
+                gpu_name = str(torch_mod.cuda.get_device_name(0))
+        except Exception:
+            pass
+
+    pkg_versions: dict[str, str] = {}
+    for pkg in _TRACKED_PACKAGES:
+        try:
+            pkg_versions[pkg] = importlib.metadata.version(pkg)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+
+    return {
+        "git_commit": _get_git_commit(),
+        "config_sha256": str(cfg_sha),
+        "seed": int(cfg.get("seed", 42)),
+        "aligned_with_scale": bool(align_mode.lower().strip() == "sim3"),
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "hardware": {
+            "platform": platform.platform(),
+            "python": platform.python_version(),
+            "cpu": platform.processor() or platform.machine(),
+            "cuda_available": cuda_available,
+            "gpu_name": gpu_name,
+        },
+        "package_versions": pkg_versions,
+    }
+
+
+def _format_run_log(metrics: Mapping[str, Any], seq_name: str, output_dir: Path) -> str:
+    """Format a human-readable `run.log` summary per `FR-31` & `IR-3`."""
+    ate = metrics.get("ate", {})
+    rpe = metrics.get("rpe", {})
+    diag = metrics.get("diagnostics", {})
+    rt = metrics.get("runtime", {})
+    hw = metrics.get("hardware", {})
+    pkgs = metrics.get("package_versions", {})
+
+    lines = [
+        "=== Semantic-Aware Robust Stereo Visual Odometry — Run Log ===",
+        f"Timestamp (UTC): {metrics.get('timestamp_utc', 'unknown')}",
+        f"Method:          {metrics.get('method', 'unknown')}",
+        f"Sequence:        {seq_name}  frames=[{metrics.get('start_frame', 0)}:{metrics.get('end_frame', 0)}) ({metrics.get('num_frames', 0)} frames)",
+        f"Output Dir:      {output_dir}",
+        f"Git Commit:      {metrics.get('git_commit', 'unknown')}",
+        f"Config SHA256:   {metrics.get('config_sha256', 'unknown')}",
+        f"Seed:            {metrics.get('seed', 42)}",
+        f"Scale Aligned:   {metrics.get('aligned_with_scale', False)}",
+        f"Hardware:        {hw.get('platform', '?')} | Python {hw.get('python', '?')} | CUDA={hw.get('cuda_available', False)} ({hw.get('gpu_name') or 'CPU'})",
+        "Packages:        " + ", ".join(f"{k}=={v}" for k, v in pkgs.items()),
+        "",
+        "--- Evaluation Summary ---",
+    ]
+    if ate:
+        lines.append(
+            f"ATE [m]:         rmse={ate.get('rmse', 0.0):.4f}  mean={ate.get('mean', 0.0):.4f}  "
+            f"median={ate.get('median', 0.0):.4f}  max={ate.get('max', 0.0):.4f}"
+        )
+    if rpe:
+        lines.append(
+            f"RPE:             t_err={rpe.get('t_err', 0.0):.3f}%  r_err={rpe.get('r_err', 0.0):.3f} deg/100m  "
+            f"trans_rmse={rpe.get('trans_rmse', 0.0):.4f} m  rot_rmse={rpe.get('rot_rmse', 0.0):.4f} deg"
+        )
+    if diag:
+        lines.append(
+            f"Diagnostics:     inliers={diag.get('mean_inliers', 0.0):.2f}  hessian_cond={diag.get('hessian_cond', 0.0):.1f}  "
+            f"scale_drift={diag.get('scale_drift', 0.0):.5f}  mask_ratio={diag.get('mask_ratio', 0.0):.5f}  "
+            f"moving_ratio={diag.get('moving_ratio', 0.0):.5f}  parked_kept={diag.get('parked_kept', 0.0):.5f}  "
+            f"skip_ratio={diag.get('skip_ratio', 0.0):.4f}  failure_rate={diag.get('failure_rate', 0.0):.4f}"
+        )
+    lines.append(
+        f"Runtime [ms]:    mean={rt.get('mean_ms', 0.0):.2f}  median={rt.get('median_ms', 0.0):.2f}  "
+        f"p95={rt.get('p95_ms', 0.0):.2f}  std={rt.get('std_ms', 0.0):.2f}  fps={rt.get('fps', 0.0):.2f}"
+    )
+    bd = rt.get("breakdown", {})
+    if bd:
+        lines.append(
+            "Breakdown [ms]:  " + "  ".join(f"{k}={v:.2f}" for k, v in bd.items())
+        )
+    return "\n".join(lines) + "\n"
 
 
 @dataclass
@@ -151,6 +314,7 @@ class StereoVOPipeline:
         """
         calib = self.sequence.calib
         K = calib.K
+        _seed_everything(int(self.cfg.get("seed", 42)))
 
         # Normalize ground-truth trajectory relative to start_frame so T_0 = I
         gt_origin_inv: Optional[np.ndarray] = None
@@ -857,19 +1021,50 @@ class StereoVOPipeline:
                 per_frame_records=per_frame_records,
             )
 
-        mean_total_ms = float(np.mean([r["t_total_ms"] for r in per_frame_records])) if per_frame_records else 0.0
+        total_ms_arr = (
+            np.asarray([r["t_total_ms"] for r in per_frame_records], dtype=np.float64)
+            if per_frame_records
+            else np.zeros(0, dtype=np.float64)
+        )
+        mean_total_ms = float(np.mean(total_ms_arr)) if len(total_ms_arr) > 0 else 0.0
+        median_total_ms = float(np.median(total_ms_arr)) if len(total_ms_arr) > 0 else 0.0
+        p95_total_ms = float(np.percentile(total_ms_arr, 95)) if len(total_ms_arr) > 0 else 0.0
+        std_total_ms = float(np.std(total_ms_arr)) if len(total_ms_arr) > 0 else 0.0
         mean_fps = 1000.0 / max(mean_total_ms, 1e-3) if mean_total_ms > 0 else 0.0
+
+        mean_feat_ms = round(float(np.mean([r["t_feat_ms"] for r in per_frame_records])), 3) if per_frame_records else 0.0
+        mean_seg_ms = round(float(np.mean([r["t_seg_ms"] for r in per_frame_records])), 3) if per_frame_records else 0.0
+        mean_match_ms = round(float(np.mean([r["t_match_ms"] for r in per_frame_records])), 3) if per_frame_records else 0.0
+        mean_tri_ms = round(float(np.mean([r["t_tri_ms"] for r in per_frame_records])), 3) if per_frame_records else 0.0
+        mean_pose_ms = round(float(np.mean([r["t_pose_ms"] for r in per_frame_records])), 3) if per_frame_records else 0.0
+        mean_ba_ms = round(float(np.mean([r["t_ba_ms"] for r in per_frame_records])), 3) if per_frame_records else 0.0
+
         runtime_summary = {
+            "mean_ms": round(mean_total_ms, 3),
+            "median_ms": round(median_total_ms, 3),
+            "p95_ms": round(p95_total_ms, 3),
+            "std_ms": round(std_total_ms, 3),
+            "fps": round(mean_fps, 2),
             "mean_total_ms": round(mean_total_ms, 3),
             "mean_fps": round(mean_fps, 2),
-            "mean_feat_ms": round(float(np.mean([r["t_feat_ms"] for r in per_frame_records])), 3) if per_frame_records else 0.0,
-            "mean_seg_ms": round(float(np.mean([r["t_seg_ms"] for r in per_frame_records])), 3) if per_frame_records else 0.0,
-            "mean_match_ms": round(float(np.mean([r["t_match_ms"] for r in per_frame_records])), 3) if per_frame_records else 0.0,
-            "mean_tri_ms": round(float(np.mean([r["t_tri_ms"] for r in per_frame_records])), 3) if per_frame_records else 0.0,
-            "mean_pose_ms": round(float(np.mean([r["t_pose_ms"] for r in per_frame_records])), 3) if per_frame_records else 0.0,
-            "mean_ba_ms": round(float(np.mean([r["t_ba_ms"] for r in per_frame_records])), 3) if per_frame_records else 0.0,
+            "mean_feat_ms": mean_feat_ms,
+            "mean_seg_ms": mean_seg_ms,
+            "mean_match_ms": mean_match_ms,
+            "mean_tri_ms": mean_tri_ms,
+            "mean_pose_ms": mean_pose_ms,
+            "mean_ba_ms": mean_ba_ms,
+            "breakdown": {
+                "t_feat": mean_feat_ms,
+                "t_seg": mean_seg_ms,
+                "t_match": mean_match_ms,
+                "t_tri": mean_tri_ms,
+                "t_pose": mean_pose_ms,
+                "t_ba": mean_ba_ms,
+                "t_total": round(mean_total_ms, 3),
+            },
         }
 
+        repro_meta = _collect_reproducibility_metadata(self.cfg, align_mode)
         metrics = {
             "method": self.cfg.get("method", "M1_baseline"),
             "num_frames": len(poses_pred_arr),
@@ -879,6 +1074,7 @@ class StereoVOPipeline:
             "rpe": rpe_summary,
             "diagnostics": diag_summary,
             "runtime": runtime_summary,
+            **repro_meta,
         }
 
         if output_dir is not None:
@@ -899,6 +1095,13 @@ class StereoVOPipeline:
             clean_cfg = {k: v for k, v in self.cfg.items() if not str(k).startswith("_")}
             with (out_path / "config.yaml").open("w", encoding="utf-8") as f:
                 yaml.safe_dump(clean_cfg, f, sort_keys=False)
+
+            seq_dir = getattr(self.sequence, "seq_dir", None)
+            seq_name = Path(seq_dir).name if seq_dir is not None else type(self.sequence).__name__
+            (out_path / "run.log").write_text(
+                _format_run_log(metrics, seq_name=seq_name, output_dir=out_path),
+                encoding="utf-8",
+            )
 
         return PipelineRunSummary(
             poses_pred=poses_pred_arr,

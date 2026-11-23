@@ -43,7 +43,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     """
     p = argparse.ArgumentParser(
         prog="main.py",
-        description="Semantic-Aware Robust Stereo Visual Odometry — canonical entry (Task 0 stub).",
+        description="Semantic-Aware Robust Stereo Visual Odometry — canonical CLI entry.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument(
@@ -82,9 +82,15 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="Disable motion compensation even if config enables (FR-17)",
     )
     p.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Optional RNG seed override for multi-seed reproducibility runs (NFR-1)",
+    )
+    p.add_argument(
         "--dry-run",
         action="store_true",
-        help="Only validate config+data, do not run pipeline (useful for Task 0)",
+        help="Only validate config+data, do not run pipeline",
     )
     return p.parse_args(argv)
 
@@ -299,7 +305,7 @@ def main(argv=None) -> int:
         Exit code 0 on success (including dry-run stub), 2 on user error.
     """
     args = parse_args(argv)
-    print("=== Semantic-Aware Robust Stereo Visual Odometry — main.py (Task 0 stub) ===")
+    print("=== Semantic-Aware Robust Stereo Visual Odometry — main.py ===")
     print(f"Python: {platform.python_version()}  Platform: {platform.platform()}")
     print(f"Config: {args.config}")
     print(f"Seq:    {args.seq}  (resolved: {args.seq.resolve()})")
@@ -372,8 +378,7 @@ def main(argv=None) -> int:
     scaffold_empty = sum(1 for p in scaffold_markers if p.exists() and p.stat().st_size == 0)
     if scaffold_empty >= 2 or args.dry_run:
         print("")
-        print("--- Task 0 status: hygiene validated ---")
-        print(f"Scaffold files empty: {scaffold_empty}/{len(scaffold_markers)}")
+        print("--- Dry-run validation passed ---")
         print(f"To run full VO: python main.py --config {args.config} --seq {args.seq} --out {args.out}")
         if info.get("errors"):
             print("[ERROR] Data validation has errors — fix before running.", file=sys.stderr)
@@ -383,6 +388,9 @@ def main(argv=None) -> int:
     if info.get("errors"):
         print("[ERROR] Cannot run pipeline due to sequence validation errors.", file=sys.stderr)
         return 2
+
+    if args.seed is not None:
+        cfg["seed"] = int(args.seed)
 
     # 6) Execute End-to-End Stereo VO Pipeline (Phase 2.5.1, FR-19, IR-3)
     from stereo_vo.dataset import KittiStereoSequence

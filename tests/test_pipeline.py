@@ -80,7 +80,9 @@ class _DummySequence:
 
 
 def test_pipeline_step_and_run_artifacts(tmp_path: Path) -> None:
-    """2.5.1: Verify StereoVOPipeline.run() exports poses_pred.txt, metrics.json, per_frame.csv, config.yaml."""
+    """2.5.1 & FR-31/IR-3: Verify StereoVOPipeline.run() exports artifacts and reproducibility metadata."""
+    import json
+
     seq = _DummySequence(num_frames=4)
     cfg = load_config(Path("configs/baseline.yaml"))
 
@@ -93,6 +95,14 @@ def test_pipeline_step_and_run_artifacts(tmp_path: Path) -> None:
     assert (tmp_path / "metrics.json").exists()
     assert (tmp_path / "per_frame.csv").exists()
     assert (tmp_path / "config.yaml").exists()
+    assert (tmp_path / "run.log").exists()
+
+    saved_metrics = json.loads((tmp_path / "metrics.json").read_text(encoding="utf-8"))
+    for key in ("git_commit", "config_sha256", "seed", "aligned_with_scale", "hardware", "package_versions", "timestamp_utc"):
+        assert key in saved_metrics, f"Missing FR-31/IR-3 key {key!r} in metrics.json"
+    for rt_key in ("mean_ms", "median_ms", "p95_ms", "std_ms", "fps", "breakdown"):
+        assert rt_key in saved_metrics["runtime"], f"Missing runtime key {rt_key!r}"
+    assert "Git Commit:" in (tmp_path / "run.log").read_text(encoding="utf-8")
 
 
 def test_render_feature_overlay_and_align() -> None:
