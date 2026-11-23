@@ -88,7 +88,15 @@ def build_mask(
     sem = _semantic_cfg(cfg)
     radius = int(sem.get("dilation", 0) or 0)
 
-    M = np.isin(labels, dynamic_class_ids(cfg))
+    dyn_ids = dynamic_class_ids(cfg)
+    if labels.dtype == np.uint8:
+        lut = np.zeros(256, dtype=bool)
+        for cid in dyn_ids:
+            if 0 <= cid < 256:
+                lut[cid] = True
+        M = lut[labels]
+    else:
+        M = np.isin(labels, dyn_ids)
     C = np.where(M, np.clip(conf_arr, 0.0, 1.0), 0.0).astype(np.float32)
 
     if radius > 0:

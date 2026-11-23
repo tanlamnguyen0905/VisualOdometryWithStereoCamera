@@ -177,6 +177,7 @@ class SemanticSegmenter:
         self.latency_budget_ms = float(sem.get("latency_budget_ms", 40.0))
         self.enforce_latency_budget = bool(sem.get("enforce_latency_budget", False))
         self.imgsz = int(sem.get("imgsz", 640))
+        self.half = bool(sem.get("half", True))
         self.offline_dir = Path(offline_dir) if offline_dir is not None else None
         self.device = device
         self._model = model
@@ -372,20 +373,26 @@ class SemanticSegmenter:
             poly = np.asarray(polys[idx], dtype=np.float64)
             if cs_id is None or poly.ndim != 2 or len(poly) < 3:
                 continue
-            inst_mask = np.zeros((height, width), dtype=np.uint8)
-            if cv2 is not None:
-                cv2.fillPoly(inst_mask, [np.round(poly).astype(np.int32)], 1)
-            else:  # pragma: no cover - bounding-box fallback without OpenCV
-                x0, y0 = np.clip(poly.min(axis=0).astype(int), 0, [width - 1, height - 1])
-                x1, y1 = np.clip(poly.max(axis=0).astype(int), 0, [width - 1, height - 1])
-                inst_mask[y0 : y1 + 1, x0 : x1 + 1] = 1
-            sel = inst_mask.astype(bool)
-            if not np.any(sel):
+            poly_i32 = np.round(poly).astype(np.int32)
+            x0 = max(0, int(poly_i32[:, 0].min()))
+            y0 = max(0, int(poly_i32[:, 1].min()))
+            x1 = min(width - 1, int(poly_i32[:, 0].max()))
+            y1 = min(height - 1, int(poly_i32[:, 1].max()))
+            if x1 < x0 or y1 < y0:
                 continue
-            inst_counter += 1
-            labels[sel] = cs_id
-            conf_map[sel] = float(conf_arr[idx])
-            inst_map[sel] = inst_counter
+
+            if cv2 is not None:
+                # Direct in-place rasterization (order is already sorted back-to-front by priority)
+                inst_counter += 1
+                pts_poly = [poly_i32]
+                cv2.fillPoly(labels, pts_poly, int(cs_id))
+                cv2.fillPoly(conf_map, pts_poly, float(conf_arr[idx]))
+                cv2.fillPoly(inst_map, pts_poly, int(inst_counter))
+            else:  # pragma: no cover - bounding-box fallback without OpenCV
+                inst_counter += 1
+                labels[y0 : y1 + 1, x0 : x1 + 1] = cs_id
+                conf_map[y0 : y1 + 1, x0 : x1 + 1] = float(conf_arr[idx])
+                inst_map[y0 : y1 + 1, x0 : x1 + 1] = inst_counter
             name = self._model_names.get(model_cid, str(model_cid))
             counts[name] = counts.get(name, 0) + 1
 
@@ -399,7 +406,14 @@ class SemanticSegmenter:
         Frames without any dynamic pixel are not skipped.
         """
         dyn_ids = {CITYSCAPES_NAME_TO_ID[c] for c in self.classes if c in CITYSCAPES_NAME_TO_ID}
-        dyn = np.isin(result.labels, list(dyn_ids))
+        if result.labels.dtype == np.uint8:
+            lut = np.zeros(256, dtype=bool)
+            for cid in dyn_ids:
+                if 0 <= cid < 256:
+                    lut[cid] = True
+            dyn = lut[result.labels]
+        else:
+            dyn = np.isin(result.labels, list(dyn_ids))
         if np.any(dyn) and float(np.mean(result.confidence[dyn])) < self.tau_conf:
             result.skipped, result.skip_reason = True, "low_confidence"
             return

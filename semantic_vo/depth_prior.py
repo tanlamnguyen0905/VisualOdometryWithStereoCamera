@@ -16,6 +16,7 @@ from __future__ import annotations
 from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
+from scipy.ndimage import find_objects
 
 from semantic.segmentation import CITYSCAPES_CLASSES, CITYSCAPES_NAME_TO_ID
 from stereo_vo.dataset import StereoCalibration
@@ -81,24 +82,40 @@ def extract_bboxes_from_instances(
     if not valid_class_ids:
         return []
 
+    if lbl.dtype == np.uint8:
+        valid_lut = np.zeros(256, dtype=bool)
+        for cid in valid_class_ids:
+            if 0 <= cid < 256:
+                valid_lut[cid] = True
+        is_valid_px = valid_lut[lbl]
+    else:
+        is_valid_px = np.isin(lbl, list(valid_class_ids.keys()))
+
+    inst_valid = np.where(is_valid_px & (inst > 0), inst, 0)
+    if inst_valid.size == 0 or int(inst_valid.max()) <= 0:
+        return []
+
     bboxes: list[dict[str, Any]] = []
-    unique_ids = np.unique(inst)
-    for uid in unique_ids:
-        if uid <= 0:
+    slices = find_objects(inst_valid)
+    for uid, sl in enumerate(slices, start=1):
+        if sl is None:
             continue
-        mask = inst == uid
-        area = int(np.sum(mask))
+        sub_inst = inst_valid[sl]
+        mask = sub_inst == uid
+        area = int(np.count_nonzero(mask))
         if area < min_pixels:
             continue
-        ys, xs = np.where(mask)
-        # Majority class inside this instance
-        cls_vals, cls_counts = np.unique(lbl[mask], return_counts=True)
-        cid = int(cls_vals[int(np.argmax(cls_counts))])
+        sub_lbl = lbl[sl][mask]
+        if sub_lbl.dtype == np.uint8 or (np.issubdtype(sub_lbl.dtype, np.integer) and int(sub_lbl.min()) >= 0):
+            cid = int(np.bincount(sub_lbl).argmax())
+        else:
+            cls_vals, cls_counts = np.unique(sub_lbl, return_counts=True)
+            cid = int(cls_vals[int(np.argmax(cls_counts))])
         if cid not in valid_class_ids:
             continue
 
-        x1, x2 = float(xs.min()), float(xs.max())
-        y1, y2 = float(ys.min()), float(ys.max())
+        y1, y2 = float(sl[0].start), float(sl[0].stop - 1)
+        x1, x2 = float(sl[1].start), float(sl[1].stop - 1)
         w_px = max(x2 - x1, 1.0)
         h_px = max(y2 - y1, 1.0)
         bboxes.append(
