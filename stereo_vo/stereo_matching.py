@@ -81,16 +81,64 @@ def match_stereo(
     if cv2 is not None:
         norm_type = cv2.NORM_HAMMING if is_binary else cv2.NORM_L2
         bf = cv2.BFMatcher(norm_type, crossCheck=False)
-        knn_matches = bf.knnMatch(desc_l, desc_r, k=2)
         candidates: list[tuple[int, int, float]] = []
-        for pair in knn_matches:
-            if len(pair) < 2:
-                continue
-            m, n = pair[0], pair[1]
-            if not valid_l_mask[m.queryIdx]:
-                continue
-            if m.distance < ratio_thresh * max(n.distance, 1e-6):
-                candidates.append((int(m.queryIdx), int(m.trainIdx), float(m.distance)))
+
+        if len(pts_l) >= 200 and len(pts_r) >= 200:
+            # Rectified epipolar strip bucketing: only match within |v_L - v_R| <= max_epi_diff
+            v_l_all = pts_l[:, 1]
+            v_r_all = pts_r[:, 1]
+            order_r = np.argsort(v_r_all)
+            v_r_sorted = v_r_all[order_r]
+            desc_r_sorted = desc_r[order_r]
+
+            v_min = float(v_l_all.min())
+            v_max = float(v_l_all.max())
+            strip_h = max(16.0, max_epi_diff * 8.0)
+            n_strips = max(1, int(np.ceil((v_max - v_min + 1.0) / strip_h)))
+
+            valid_l_indices = np.where(valid_l_mask)[0]
+            if len(valid_l_indices) > 0:
+                strip_ids = np.clip(
+                    ((v_l_all[valid_l_indices] - v_min) / strip_h).astype(np.int64),
+                    0,
+                    n_strips - 1,
+                )
+                order_l = np.argsort(strip_ids)
+                sorted_l_idx = valid_l_indices[order_l]
+                sorted_strips = strip_ids[order_l]
+                boundaries = np.searchsorted(sorted_strips, np.arange(n_strips + 1))
+
+                for s in range(n_strips):
+                    b0, b1 = int(boundaries[s]), int(boundaries[s + 1])
+                    if b0 >= b1:
+                        continue
+                    l_idx_s = sorted_l_idx[b0:b1]
+                    y_lo = v_min + s * strip_h - max_epi_diff
+                    y_hi = v_min + (s + 1) * strip_h + max_epi_diff
+                    r0 = int(np.searchsorted(v_r_sorted, y_lo, side="left"))
+                    r1 = int(np.searchsorted(v_r_sorted, y_hi, side="right"))
+                    if r1 - r0 < 2:
+                        continue
+                    knn_s = bf.knnMatch(desc_l[l_idx_s], desc_r_sorted[r0:r1], k=2)
+                    r_map = order_r[r0:r1]
+                    for pair in knn_s:
+                        if len(pair) < 2:
+                            continue
+                        m, n = pair[0], pair[1]
+                        if m.distance < ratio_thresh * max(n.distance, 1e-6):
+                            candidates.append(
+                                (int(l_idx_s[m.queryIdx]), int(r_map[m.trainIdx]), float(m.distance))
+                            )
+        else:
+            knn_matches = bf.knnMatch(desc_l, desc_r, k=2)
+            for pair in knn_matches:
+                if len(pair) < 2:
+                    continue
+                m, n = pair[0], pair[1]
+                if not valid_l_mask[m.queryIdx]:
+                    continue
+                if m.distance < ratio_thresh * max(n.distance, 1e-6):
+                    candidates.append((int(m.queryIdx), int(m.trainIdx), float(m.distance)))
     else:
         # Pure NumPy fallback when cv2 is unavailable
         dl = desc_l.astype(np.float32)

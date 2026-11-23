@@ -255,32 +255,103 @@ def refine_hybrid_ba(
         d_sem = np.asarray(depths_semantic, dtype=np.float64)
         sqrt_lam = float(np.sqrt(depth_lambda))
 
-    def _residual_vector(params: np.ndarray) -> np.ndarray:
-        rvec_p = params[:3]
-        tvec_p = params[3:6]
-        proj_s = project_points(pts3d_static, rvec_p, tvec_p, K)
-        res_s = ((proj_s - pts2d_static) * sqrt_w_s).reshape(-1)
-        parts = [res_s]
+    fx, fy = float(K[0, 0]), float(K[1, 1])
+    cx, cy = float(K[0, 2]), float(K[1, 2])
+    n_d = min(len(d_pred), n_s) if has_depth_prior else 0
 
+    def _project_fast(pts3d: np.ndarray, R: np.ndarray, t: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        X_cam = (pts3d @ R.T) + t.reshape(1, 3)
+        z = np.where(np.abs(X_cam[:, 2:3]) > 1e-6, X_cam[:, 2:3], 1e-6)
+        u = fx * (X_cam[:, 0:1] / z) + cx
+        v = fy * (X_cam[:, 1:2] / z) + cy
+        return np.hstack((u, v)), X_cam
+
+    def _residual_vector(params: np.ndarray) -> np.ndarray:
+        R_p = _rodrigues_to_mat(params[:3])
+        tvec_p = params[3:6]
+        proj_s, X_cam_s = _project_fast(pts3d_static, R_p, tvec_p)
+        res_s = ((proj_s - pts2d_static) * sqrt_w_s).reshape(-1)
+        if not has_comp and not has_depth_prior:
+            return res_s
+
+        parts = [res_s]
         if has_comp:
-            proj_c = project_points(p3d_c, rvec_p, tvec_p, K)
-            res_c = ((proj_c - p2d_c) * sqrt_w_c).reshape(-1)
-            parts.append(res_c)
+            proj_c, _ = _project_fast(p3d_c, R_p, tvec_p)
+            parts.append(((proj_c - p2d_c) * sqrt_w_c).reshape(-1))
 
         if has_depth_prior:
-            # Depth in current camera frame Z_curr = (R X + t)_z vs D_sem
-            R_p = _rodrigues_to_mat(rvec_p)
-            n_d = min(len(d_pred), len(pts3d_static))
-            z_curr = (pts3d_static[:n_d] @ R_p[2, :]) + tvec_p[2]
-            res_d = sqrt_lam * (z_curr - d_sem[:n_d])
+            res_d = sqrt_lam * (X_cam_s[:n_d, 2] - d_sem[:n_d])
             parts.append(res_d)
 
         return np.concatenate(parts)
+
+    def _proj_jacobian(
+        pts3d: np.ndarray,
+        R_p: np.ndarray,
+        tvec_p: np.ndarray,
+        dR_dr: np.ndarray,
+        sqrt_w: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Exact analytic 2N x 6 Jacobian of weighted pinhole projection w.r.t. (rvec, tvec)."""
+        X_cam = (pts3d @ R_p.T) + tvec_p.reshape(1, 3)
+        X = X_cam[:, 0]
+        Y = X_cam[:, 1]
+        Z = np.where(np.abs(X_cam[:, 2]) > 1e-6, X_cam[:, 2], 1e-6)
+        inv_z = 1.0 / Z
+        inv_z2 = inv_z * inv_z
+
+        # d(X_cam) / drvec using OpenCV Rodrigues Jacobian (3 x 9 row-major: [dR00..dR22]/dr)
+        dX_dr = pts3d @ dR_dr[:, 0:3].T  # (N, 3)
+        dY_dr = pts3d @ dR_dr[:, 3:6].T  # (N, 3)
+        dZ_dr = pts3d @ dR_dr[:, 6:9].T  # (N, 3)
+
+        fx_iz = fx * inv_z
+        fy_iz = fy * inv_z
+        fx_X_iz2 = fx * X * inv_z2
+        fy_Y_iz2 = fy * Y * inv_z2
+
+        w = sqrt_w.reshape(-1)
+        J = np.empty((2 * len(pts3d), 6), dtype=np.float64)
+        # u-rows (even)
+        J[0::2, 0:3] = (fx_iz[:, None] * dX_dr - fx_X_iz2[:, None] * dZ_dr) * w[:, None]
+        J[0::2, 3] = fx_iz * w
+        J[0::2, 4] = 0.0
+        J[0::2, 5] = -fx_X_iz2 * w
+        # v-rows (odd)
+        J[1::2, 0:3] = (fy_iz[:, None] * dY_dr - fy_Y_iz2[:, None] * dZ_dr) * w[:, None]
+        J[1::2, 3] = 0.0
+        J[1::2, 4] = fy_iz * w
+        J[1::2, 5] = -fy_Y_iz2 * w
+        return J, dZ_dr
+
+    def _jacobian_matrix(params: np.ndarray) -> np.ndarray:
+        rvec_p = params[:3]
+        tvec_p = params[3:6]
+        R_p, dR_dr = cv2.Rodrigues(rvec_p)
+        if dR_dr.shape == (9, 3):
+            dR_dr = dR_dr.T
+        J_s, dZ_dr_s = _proj_jacobian(pts3d_static, R_p, tvec_p, dR_dr, sqrt_w_s)
+        if not has_comp and not has_depth_prior:
+            return J_s
+
+        parts = [J_s]
+        if has_comp:
+            J_c, _ = _proj_jacobian(p3d_c, R_p, tvec_p, dR_dr, sqrt_w_c)
+            parts.append(J_c)
+
+        if has_depth_prior:
+            J_d = np.zeros((n_d, 6), dtype=np.float64)
+            J_d[:, 0:3] = sqrt_lam * dZ_dr_s[:n_d]
+            J_d[:, 5] = sqrt_lam
+            parts.append(J_d)
+
+        return np.vstack(parts)
 
     x0 = np.concatenate((np.asarray(rvec_init, dtype=np.float64).reshape(3), np.asarray(tvec_init, dtype=np.float64).reshape(3)))
     sol = least_squares(
         _residual_vector,
         x0,
+        jac=_jacobian_matrix if cv2 is not None else "2-point",
         method="trf",
         loss="huber",
         f_scale=float(f_scale),
@@ -304,6 +375,7 @@ def estimate(
     compensated_weights: Optional[np.ndarray] = None,
     depths_semantic: Optional[np.ndarray] = None,
     return_details: bool = False,
+    refine_ba: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray] | Tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     """Estimate relative camera pose `(R, t)` via Protected RANSAC Init + Hybrid BA (`FR-9, FR-20, FR-21`).
 
@@ -382,11 +454,15 @@ def estimate(
     n_prot_support = 0
 
     if semantic_labels is not None and len(semantic_labels) == n:
-        for idx, lbl in enumerate(semantic_labels):
-            if isinstance(lbl, (int, np.integer)) and int(lbl) in protected_ids:
-                prot_mask[idx] = True
-            elif isinstance(lbl, str) and lbl.lower().strip() in protected_names:
-                prot_mask[idx] = True
+        lbl_arr = np.asarray(semantic_labels)
+        if np.issubdtype(lbl_arr.dtype, np.integer):
+            prot_mask = np.isin(lbl_arr, list(protected_ids))
+        else:
+            for idx, lbl in enumerate(semantic_labels):
+                if isinstance(lbl, (int, np.integer)) and int(lbl) in protected_ids:
+                    prot_mask[idx] = True
+                elif isinstance(lbl, str) and lbl.lower().strip() in protected_names:
+                    prot_mask[idx] = True
 
         if int(np.sum(prot_mask)) >= 12:
             ok_prot, r_prot, t_prot, inl_prot = _solve_pnp_ransac(
@@ -464,20 +540,25 @@ def estimate(
     c_p2d = compensated_pts2d if comp_enabled else None
     c_w = compensated_weights if comp_enabled else None
 
-    rvec_opt, tvec_opt, ba_diag = refine_hybrid_ba(
-        pts3d_static=p3d[inlier_mask],
-        pts2d_static=p2d[inlier_mask],
-        K=K,
-        rvec_init=rvec,
-        tvec_init=tvec,
-        weights_static=w_inliers,
-        pts3d_comp=c_p3d,
-        pts2d_comp=c_p2d,
-        weights_comp=c_w,
-        depths_pred=p3d[inlier_mask, 2],
-        depths_semantic=d_sem_inliers,
-        depth_lambda=depth_lambda,
-    )
+    if refine_ba:
+        rvec_opt, tvec_opt, ba_diag = refine_hybrid_ba(
+            pts3d_static=p3d[inlier_mask],
+            pts2d_static=p2d[inlier_mask],
+            K=K,
+            rvec_init=rvec,
+            tvec_init=tvec,
+            weights_static=w_inliers,
+            pts3d_comp=c_p3d,
+            pts2d_comp=c_p2d,
+            weights_comp=c_w,
+            depths_pred=p3d[inlier_mask, 2],
+            depths_semantic=d_sem_inliers,
+            depth_lambda=depth_lambda,
+        )
+    else:
+        rvec_opt = rvec
+        tvec_opt = tvec
+        ba_diag = {"hessian_cond": 1.0, "hessian_rank": 6, "final_cost": 0.0}
 
     # Recompute final inliers after Hybrid BA refinement
     proj_all = project_points(p3d, rvec_opt, tvec_opt, K)

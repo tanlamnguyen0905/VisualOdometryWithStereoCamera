@@ -40,15 +40,16 @@ def compute_gradient_magnitude(img: np.ndarray) -> np.ndarray:
     if cv2 is not None:
         gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
         gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-        mag = np.hypot(gx, gy)
+        mag = cv2.magnitude(gx, gy)
     else:
         gy, gx = np.gradient(gray)
         mag = np.hypot(gx, gy).astype(np.float32)
 
-    max_val = float(np.max(mag))
+    max_val = float(mag.max()) if mag.size else 0.0
     if max_val > 1e-6:
-        mag = mag / max_val
-    return np.clip(mag, 0.0, 1.0)
+        mag *= np.float32(1.0 / max_val)
+    np.clip(mag, 0.0, 1.0, out=mag)
+    return mag
 
 
 def rho(
@@ -72,31 +73,28 @@ def rho(
     grad_map = np.asarray(grad, dtype=np.float32)
     h, w = grad_map.shape[:2]
 
+    sal_cfg = cfg.get("saliency", cfg) if isinstance(cfg, Mapping) else {}
+    alpha = np.float32(sal_cfg.get("alpha", 0.7))
+    beta = np.float32(sal_cfg.get("beta", 0.3))
+
     if P_dyn is None:
-        p_dyn_map = np.zeros((h, w), dtype=np.float32)
+        raw_rho = alpha + beta * np.clip(grad_map, 0.0, 1.0)
     else:
         p_dyn_map = np.asarray(P_dyn, dtype=np.float32)
         if p_dyn_map.shape != (h, w):
             raise ValueError(f"P_dyn shape {p_dyn_map.shape} does not match grad shape {(h, w)}")
-        p_dyn_map = np.clip(p_dyn_map, 0.0, 1.0)
+        p_clamped = np.clip(p_dyn_map, 0.0, 1.0)
+        raw_rho = (alpha * (np.float32(1.0) - p_clamped)) + (beta * np.clip(grad_map, 0.0, 1.0))
+        # Suppress high-confidence dynamic regions strongly so static regions get uniform budget
+        raw_rho[p_clamped > 0.75] *= np.float32(0.15)
 
-    sal_cfg = cfg.get("saliency", cfg) if isinstance(cfg, Mapping) else {}
-    alpha = float(sal_cfg.get("alpha", 0.7))
-    beta = float(sal_cfg.get("beta", 0.3))
-
-    static_prior = 1.0 - p_dyn_map
-    raw_rho = (alpha * static_prior) + (beta * np.clip(grad_map, 0.0, 1.0))
-
-    # Suppress high-confidence dynamic regions strongly so static regions get uniform budget
-    raw_rho = raw_rho * np.where(p_dyn_map > 0.75, 0.15, 1.0).astype(np.float32)
-
-    min_v = float(np.min(raw_rho))
-    max_v = float(np.max(raw_rho))
+    min_v = float(raw_rho.min()) if raw_rho.size else 0.0
+    max_v = float(raw_rho.max()) if raw_rho.size else 0.0
     if max_v - min_v > 1e-6:
-        norm_rho = (raw_rho - min_v) / (max_v - min_v)
-    else:
-        norm_rho = np.ones_like(raw_rho, dtype=np.float32)
-    return norm_rho.astype(np.float32)
+        raw_rho -= np.float32(min_v)
+        raw_rho *= np.float32(1.0 / (max_v - min_v))
+        return raw_rho
+    return np.ones((h, w), dtype=np.float32)
 
 
 def saliency_weighted_nms(
@@ -151,50 +149,46 @@ def saliency_weighted_nms(
     num_cells = grid_rows * grid_cols
     base_quota = max(1, int(np.ceil(nfeatures / float(num_cells))))
 
-    selected: list[int] = []
-    occupied = np.zeros((h, w), dtype=bool)
+    # Single global descending sort + O(1) cell-strided occupancy grid (eliminates 32x np.where + 2D slicing)
     r_nms = max(0, int(nms_radius))
+    step = max(1, r_nms)
+    gw = (w // step) + 1
+    gh = (h // step) + 1
+    occ = bytearray(gh * gw)
+
+    global_order = np.argsort(-combined)
+    u_g = (u // step).tolist()
+    v_g = (v // step).tolist()
+    cids = cell_ids.tolist()
+    order_list = global_order.tolist()
+
+    cell_counts = [0] * num_cells
+    selected: list[int] = []
+    overflow: list[int] = []
 
     # Pass 1: Grid-uniform selection weighted by saliency
-    for cid in range(num_cells):
-        in_cell = np.where(cell_ids == cid)[0]
-        if len(in_cell) == 0:
+    for idx in order_list:
+        cell_key = v_g[idx] * gw + u_g[idx]
+        if occ[cell_key]:
             continue
-        order = in_cell[np.argsort(-combined[in_cell])]
-        count = 0
-        for idx in order:
-            px, py = int(u[idx]), int(v[idx])
-            if occupied[py, px]:
-                continue
-            selected.append(int(idx))
-            if r_nms > 0:
-                y0, y1 = max(0, py - r_nms), min(h, py + r_nms + 1)
-                x0, x1 = max(0, px - r_nms), min(w, px + r_nms + 1)
-                occupied[y0:y1, x0:x1] = True
-            else:
-                occupied[py, px] = True
-            count += 1
-            if count >= base_quota or len(selected) >= nfeatures:
+        cid = cids[idx]
+        if cell_counts[cid] < base_quota:
+            selected.append(idx)
+            occ[cell_key] = 1
+            cell_counts[cid] += 1
+            if len(selected) >= nfeatures:
                 break
-        if len(selected) >= nfeatures:
-            break
+        else:
+            overflow.append(idx)
 
-    # Pass 2: If total selected < nfeatures, fill remaining slots globally by combined saliency score
-    if len(selected) < nfeatures:
-        selected_set = set(selected)
-        global_order = np.argsort(-combined)
-        for idx in global_order:
-            idx_int = int(idx)
-            if idx_int in selected_set:
+    # Pass 2: If total selected < nfeatures, fill remaining slots from pre-sorted overflow
+    if len(selected) < nfeatures and overflow:
+        for idx in overflow:
+            cell_key = v_g[idx] * gw + u_g[idx]
+            if occ[cell_key]:
                 continue
-            px, py = int(u[idx_int]), int(v[idx_int])
-            if occupied[py, px]:
-                continue
-            selected.append(idx_int)
-            if r_nms > 0:
-                y0, y1 = max(0, py - r_nms), min(h, py + r_nms + 1)
-                x0, x1 = max(0, px - r_nms), min(w, px + r_nms + 1)
-                occupied[y0:y1, x0:x1] = True
+            selected.append(idx)
+            occ[cell_key] = 1
             if len(selected) >= nfeatures:
                 break
 
