@@ -39,6 +39,22 @@ PIPELINE_PRESETS: dict[str, tuple[str, str]] = {
         "configs/baseline.yaml",
         "Geometric Stereo VO Baseline: ORB/SuperPoint + Protected RANSAC + Huber BA (Phase 2.5).",
     ),
+    "M2-mask — Blind Dynamic Mask (DS-SLAM / DynaSLAM Replay)": (
+        "configs/mask_only.yaml",
+        "Blind deletion of all M(x,y)==1 dynamic pixels (cars, pedestrians) regardless of motion state (FR-15).",
+    ),
+    "M2 — Selective Temporal Hard Filter (Keeps Parked Cars)": (
+        "configs/hard_temporal.yaml",
+        "3-frame temporal consistency check (t-2..t): rejects moving vehicles while keeping 100% of parked cars (FR-14, FR-15).",
+    ),
+    "M2b — Adaptive Soft-Weighting in BA (Diagonal W)": (
+        "configs/soft_weight.yaml",
+        "Preserves feature count with continuous semantic-confidence weights W in Hybrid BA (FR-5, FR-14, FR-16).",
+    ),
+    "M3 — Full Hybrid (Soft + ICP Motion Comp + Depth Prior)": (
+        "configs/motion_comp.yaml",
+        "Per-object 6-DoF ICP motion compensation + object-size depth prior + soft-weighted Hybrid BA (FR-17, FR-18, FR-21).",
+    ),
 }
 
 
@@ -59,6 +75,20 @@ def get_cached_sequence(seq_path_str: str) -> KittiStereoSequence:
     return KittiStereoSequence(Path(seq_path_str))
 
 
+@st.cache_resource(show_spinner="Đang nạp mô hình Semantic Segmentation (YOLOv8_Cityscapes.pt)...")
+def get_cached_segmenter(model_name: str, offline_dir_str: str | None) -> Any:
+    """Load and cache `SemanticSegmenter` so weights are only loaded once per session."""
+    from semantic.segmentation import SemanticSegmenter
+
+    seg = SemanticSegmenter(
+        {"semantic": {"model": model_name}},
+        offline_dir=Path(offline_dir_str) if offline_dir_str else None,
+    )
+    seg._ensure_model()
+    seg.warmup()
+    return seg
+
+
 def poses_to_kitti_string(poses: np.ndarray) -> str:
     """Serialize `(N, 4, 4)` poses into KITTI 12-float-per-line string for download."""
     buf = io.StringIO()
@@ -76,9 +106,9 @@ def main() -> None:
         initial_sidebar_state="expanded",
     )
 
-    st.title("🚗 Stereo Visual Odometry — Interactive Demo (Phase 2.5 Baseline)")
+    st.title("🚗 Semantic-Aware Stereo Visual Odometry — Interactive Demo")
     st.caption(
-        "KITTI Odometry Benchmark · Phase 2.5 End-to-End Baseline Pipeline, Evaluation (`ATE`, `RPE`, `Hessian`) & Visualization"
+        "KITTI Odometry Benchmark · Phase 3.6 YOLOv8-Cityscapes Semantic Segmentation + Evaluation (`ATE`, `RPE`, `Hessian`) & Live Visualization"
     )
 
     # -------------------------------------------------------------------------
@@ -116,8 +146,9 @@ def main() -> None:
             index=0,
         )
         config_rel_path, preset_desc = PIPELINE_PRESETS[selected_preset_label]
+        base_cfg = load_config(Path(config_rel_path))
+        sem_mode_active = bool(base_cfg.get("semantic", {}).get("enabled", False))
         st.caption(f"ℹ️ *{preset_desc}* (`{config_rel_path}`)")
-        st.caption("*(Các chế độ Semantic VO `M2 / M2-mask / M2b / M3` sẽ được mở khóa ở Phase 3 & 4)*")
 
         col_s1, col_s2 = st.columns(2)
         with col_s1:
@@ -144,7 +175,6 @@ def main() -> None:
         end_frame = start_frame + num_frames
 
         with st.expander("🔧 Tinh chỉnh tham số (Hyperparameters)", expanded=False):
-            base_cfg = load_config(Path(config_rel_path))
             det_default = str(base_cfg.get("feature", {}).get("type", "orb"))
             det_options = ["orb", "superpoint", "sift"]
             det_type = st.selectbox(
@@ -171,8 +201,83 @@ def main() -> None:
                 options=["se3", "sim3", "none"],
                 index=0,
             )
+            sem_conf_thresh = float(base_cfg.get("semantic", {}).get("threshold", 0.5))
+            sem_dilation = int(base_cfg.get("semantic", {}).get("dilation", 1))
+            sem_tau_motion = float(base_cfg.get("semantic", {}).get("tau_motion", 2.5))
+            soft_weight_alpha = float(base_cfg.get("soft_weight", {}).get("alpha", 0.8))
+            icp_iters = int(base_cfg.get("motion_comp", {}).get("icp_iters", 15))
+            depth_prior_lambda = float(base_cfg.get("depth_prior", {}).get("lambda", 0.0))
+            saliency_toggle = bool(base_cfg.get("saliency", {}).get("enabled", False))
+            if sem_mode_active:
+                st.divider()
+                st.markdown("**Tham số Semantic & Temporal Filter (Phase 3–4)**")
+                sem_conf_thresh = st.slider(
+                    "Ngưỡng Confidence (YOLOv8-Cityscapes)",
+                    min_value=0.1,
+                    max_value=0.9,
+                    value=float(base_cfg.get("semantic", {}).get("threshold", 0.35)),
+                    step=0.05,
+                )
+                sem_dilation = st.slider(
+                    "Mask Dilation Radius (px)",
+                    min_value=0,
+                    max_value=5,
+                    value=int(base_cfg.get("semantic", {}).get("dilation", 1)),
+                    step=1,
+                )
+                base_sem_mode = str(base_cfg.get("semantic", {}).get("mode", ""))
+                if base_sem_mode in ("hard_temporal", "soft_weight", "motion_comp"):
+                    sem_tau_motion = st.slider(
+                        "Ngưỡng 3-frame Residual τ_motion (px)",
+                        min_value=0.5,
+                        max_value=8.0,
+                        value=float(base_cfg.get("semantic", {}).get("tau_motion", 2.5)),
+                        step=0.5,
+                    )
+                if base_sem_mode in ("soft_weight", "motion_comp"):
+                    soft_weight_alpha = st.slider(
+                        "Hệ số Soft-Weighting α (`FR-16`)",
+                        min_value=0.0,
+                        max_value=1.0,
+                        value=float(base_cfg.get("soft_weight", {}).get("alpha", 0.8)),
+                        step=0.1,
+                    )
+                if base_sem_mode == "motion_comp":
+                    icp_iters = st.slider(
+                        "Số vòng lặp 6-DoF ICP (`FR-17`)",
+                        min_value=5,
+                        max_value=30,
+                        value=int(base_cfg.get("motion_comp", {}).get("icp_iters", 15)),
+                        step=5,
+                    )
+                    depth_prior_lambda = st.slider(
+                        "Trọng số Depth Prior λ (`FR-18`)",
+                        min_value=0.0,
+                        max_value=1.0,
+                        value=float(base_cfg.get("depth_prior", {}).get("lambda", 0.1)),
+                        step=0.05,
+                    )
+                saliency_toggle = st.checkbox(
+                    "Bật Semantic Saliency Sampling (`FR-5`)",
+                    value=bool(base_cfg.get("saliency", {}).get("enabled", False)),
+                )
 
         show_trails = st.checkbox("Hiển thị vệt Optical Flow", value=True)
+        show_semantic_mask = False
+        mask_alpha = 0.35
+        use_offline_cache = False
+        if sem_mode_active:
+            show_semantic_mask = st.checkbox("Hiển thị lớp phủ Semantic Mask (Alpha-Blending)", value=True)
+            if show_semantic_mask:
+                mask_alpha = st.slider("Độ mờ Semantic Mask (α)", 0.05, 0.80, 0.35, 0.05)
+            cache_seq_dir = Path("data/masks") / selected_seq_name
+            has_cache = cache_seq_dir.is_dir() and any(cache_seq_dir.glob("*.npz"))
+            use_offline_cache = st.checkbox(
+                f"Dùng Offline Mask Cache (`data/masks/{selected_seq_name}`)",
+                value=has_cache,
+                disabled=not has_cache,
+                help="Tạo cache bằng: python -m semantic.segmentation --seq data/sequences/<seq> --offline",
+            )
         save_to_disk = st.checkbox("Lưu kết quả vào `experiments/`", value=True)
 
         run_clicked = st.button("🚀 Chạy Pipeline", type="primary", width="stretch")
@@ -202,8 +307,9 @@ def main() -> None:
             st.subheader("📷 Stereo Camera Left & Feature Tracking")
             cam_placeholder = st.empty()
             st.markdown(
-                "**Chú giải điểm đặc trưng:** "
-                "🟢 `Static Inlier (RANSAC/BA)` · ⚪ `RANSAC Outlier`"
+                "**Chú giải:** "
+                "🟢 `Static Inlier` · 🟡 `Parked Car Retained` · 🔴 `Dynamic Rejected` · "
+                "⚪ `RANSAC Outlier` · 🟣 `Road / Static Cityscapes`"
             )
         with vis_right:
             st.subheader("🗺️ Bản Đồ Quỹ Đạo (Ground Truth vs. Estimated)")
@@ -234,11 +340,33 @@ def main() -> None:
             cfg_run.setdefault("ransac", {})["reproj_thresh"] = float(reproj_thresh)
             cfg_run.setdefault("evaluation", {})["align"] = align_mode
 
+            cached_segmenter = None
+            offline_dir_arg: Path | None = None
+            if sem_mode_active:
+                cfg_run.setdefault("semantic", {})["threshold"] = float(sem_conf_thresh)
+                cfg_run["semantic"]["dilation"] = int(sem_dilation)
+                cfg_run["semantic"]["tau_motion"] = float(sem_tau_motion)
+                cfg_run.setdefault("soft_weight", {})["alpha"] = float(soft_weight_alpha)
+                cfg_run.setdefault("motion_comp", {})["icp_iters"] = int(icp_iters)
+                cfg_run.setdefault("depth_prior", {})["lambda"] = float(depth_prior_lambda)
+                cfg_run["depth_prior"]["enabled"] = bool(depth_prior_lambda > 0.0)
+                cfg_run.setdefault("saliency", {})["enabled"] = bool(saliency_toggle)
+                offline_dir_arg = Path("data/masks") / selected_seq_name if use_offline_cache else None
+                model_name = str(cfg_run["semantic"].get("model", "YOLOv8_Cityscapes.pt"))
+                cached_segmenter = get_cached_segmenter(
+                    model_name,
+                    str(offline_dir_arg) if offline_dir_arg is not None else None,
+                )
+                # Sync runtime threshold/tau_conf onto the cached segmenter instance
+                cached_segmenter.threshold = float(sem_conf_thresh)
+
             pipeline = StereoVOPipeline(
                 sequence=sequence,
                 cfg=cfg_run,
                 start_frame=start_frame,
                 end_frame=end_frame,
+                offline_masks_dir=offline_dir_arg,
+                segmenter=cached_segmenter,
             )
 
             poses_pred_list: list[np.ndarray] = []
@@ -263,7 +391,17 @@ def main() -> None:
                         "mean_reproj_error": frame_res.mean_reproj_error,
                         "ate_rmse_so_far": frame_res.ate_rmse_so_far,
                         "rpe_step_m": frame_res.rpe_step_m,
+                        "mask_ratio": frame_res.mask_ratio,
+                        "moving_ratio": frame_res.moving_ratio,
+                        "parked_kept": frame_res.parked_kept,
+                        "num_dynamic_rejected": frame_res.num_dynamic_rejected,
+                        "num_compensated": frame_res.num_compensated,
+                        "w_mean": frame_res.w_mean,
+                        "num_parked_retained": frame_res.num_parked_retained,
+                        "semantic_skipped": frame_res.semantic_skipped,
+                        "protected_init_used": frame_res.protected_init_used,
                         "t_feat_ms": frame_res.runtime_ms.get("t_feat", 0.0),
+                        "t_seg_ms": frame_res.runtime_ms.get("t_seg", 0.0),
                         "t_match_ms": frame_res.runtime_ms.get("t_match", 0.0),
                         "t_tri_ms": frame_res.runtime_ms.get("t_tri", 0.0),
                         "t_pose_ms": frame_res.runtime_ms.get("t_pose", 0.0),
@@ -306,10 +444,25 @@ def main() -> None:
                     kp_status=frame_res.kp_status,
                     pts_2d_prev=frame_res.pts_2d_prev_matched,
                     show_trails=show_trails,
+                    semantic_labels=frame_res.semantic_labels if show_semantic_mask else None,
+                    dynamic_mask=frame_res.dynamic_mask if show_semantic_mask else None,
+                    mask_alpha=mask_alpha,
                 )
+                cap = (
+                    f"Frame {frame_res.frame_idx} · Inliers: {frame_res.num_inliers} · "
+                    f"Reproj Err: {frame_res.mean_reproj_error:.2f} px"
+                )
+                if sem_mode_active:
+                    seg_tag = "SKIPPED" if frame_res.semantic_skipped else f"Mask: {frame_res.mask_ratio * 100:.1f}%"
+                    prot_tag = "✓" if frame_res.protected_init_used else "—"
+                    cap += (
+                        f" · {seg_tag} · DynDrop: {frame_res.num_dynamic_rejected} · "
+                        f"ParkedKept: {frame_res.num_parked_retained} · "
+                        f"t_seg: {frame_res.runtime_ms.get('t_seg', 0.0):.1f} ms · Protected: {prot_tag}"
+                    )
                 cam_placeholder.image(
                     last_overlay_rgb,
-                    caption=f"Frame {frame_res.frame_idx} · Inliers: {frame_res.num_inliers} · Reproj Err: {frame_res.mean_reproj_error:.2f} px",
+                    caption=cap,
                     width="stretch",
                 )
 
@@ -359,9 +512,8 @@ def main() -> None:
 
             df_rec = pd.DataFrame(records).set_index("frame_idx")
             inlier_chart_placeholder.line_chart(df_rec[["num_stereo", "num_temporal", "inliers"]])
-            runtime_chart_placeholder.area_chart(
-                df_rec[["t_feat_ms", "t_match_ms", "t_tri_ms", "t_pose_ms", "t_ba_ms"]]
-            )
+            rt_cols = ["t_feat_ms", "t_seg_ms", "t_match_ms", "t_tri_ms", "t_pose_ms", "t_ba_ms"]
+            runtime_chart_placeholder.area_chart(df_rec[[c for c in rt_cols if c in df_rec.columns]])
 
             metrics_bundle = {
                 "method": cfg_run.get("method", "M1_baseline"),
@@ -374,6 +526,7 @@ def main() -> None:
                 "runtime": {
                     "mean_fps": float(df_rec["fps"].mean()),
                     "mean_total_ms": float(df_rec["t_total_ms"].mean()),
+                    "mean_seg_ms": float(df_rec["t_seg_ms"].mean()),
                 },
             }
 
@@ -430,9 +583,8 @@ def main() -> None:
                 width="stretch",
             )
             inlier_chart_placeholder.line_chart(df_rec[["num_stereo", "num_temporal", "inliers"]])
-            runtime_chart_placeholder.area_chart(
-                df_rec[["t_feat_ms", "t_match_ms", "t_tri_ms", "t_pose_ms", "t_ba_ms"]]
-            )
+            rt_cols = ["t_feat_ms", "t_seg_ms", "t_match_ms", "t_tri_ms", "t_pose_ms", "t_ba_ms"]
+            runtime_chart_placeholder.area_chart(df_rec[[c for c in rt_cols if c in df_rec.columns]])
 
         if st.session_state["last_run"] is not None:
             saved = st.session_state["last_run"]

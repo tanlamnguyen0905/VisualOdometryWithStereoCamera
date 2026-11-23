@@ -16,8 +16,11 @@ import numpy as np
 
 from evaluation.ate import compute_ate
 
-# Keypoint visualization status codes
+# Keypoint visualization status codes (Phase 2.5 & Phase 4)
 KP_STATIC_INLIER = 0
+KP_PARKED_CAR_RETAINED = 1
+KP_DYNAMIC_REJECTED = 2
+KP_MOTION_COMPENSATED = 3
 KP_GEOMETRIC_OUTLIER = 4
 
 try:
@@ -25,11 +28,97 @@ try:
 except ImportError:  # pragma: no cover
     cv2 = None  # type: ignore[assignment]
 
-# RGB color palette for geometric keypoint status overlays (Phase 2.5)
+# RGB color palette for keypoint status overlays (docs/TASK.md §2.5.2)
 STATUS_COLORS_RGB: dict[int, tuple[int, int, int]] = {
-    KP_STATIC_INLIER: (46, 204, 113),       # Green: geometric RANSAC/BA inliers
-    KP_GEOMETRIC_OUTLIER: (149, 165, 166),  # Gray: geometric RANSAC outliers
+    KP_STATIC_INLIER: (46, 204, 113),        # Green: static RANSAC/BA inliers
+    KP_PARKED_CAR_RETAINED: (241, 196, 15),  # Yellow: parked car keypoints retained (FR-14)
+    KP_DYNAMIC_REJECTED: (231, 76, 60),      # Red: dynamic moving keypoints rejected (FR-15)
+    KP_MOTION_COMPENSATED: (155, 89, 182),   # Purple: ICP motion-compensated points (FR-17)
+    KP_GEOMETRIC_OUTLIER: (149, 165, 166),   # Gray: geometric RANSAC outliers
 }
+
+# Subtle Cityscapes RGB palette for alpha-blending static & dynamic semantic classes (Phase 3.6)
+CITYSCAPES_PALETTE_RGB: dict[int, tuple[int, int, int]] = {
+    0: (128, 64, 128),    # road
+    1: (244, 35, 232),    # sidewalk
+    2: (70, 70, 70),      # building
+    3: (102, 102, 156),   # wall
+    4: (190, 153, 153),   # fence
+    5: (241, 196, 15),    # pole (highlighted yellow-gold as protected static anchor)
+    6: (250, 170, 30),    # traffic light
+    7: (220, 220, 0),     # traffic sign
+    8: (107, 142, 35),    # vegetation
+    9: (152, 251, 152),   # terrain
+    10: (70, 130, 180),   # sky
+    11: (220, 20, 60),    # person
+    12: (255, 0, 0),      # rider
+    13: (231, 76, 60),    # car
+    14: (192, 57, 43),    # truck
+    15: (230, 126, 34),   # bus
+    16: (211, 84, 0),     # train
+    17: (255, 82, 82),    # motorcycle
+    18: (255, 107, 129),  # bicycle
+}
+
+DYNAMIC_OVERLAY_COLOR_RGB: tuple[int, int, int] = (231, 76, 60)  # Vivid red for dynamic mask M(x,y)
+
+
+def blend_semantic_overlay(
+    image_rgb: np.ndarray,
+    semantic_labels: Optional[np.ndarray] = None,
+    dynamic_mask: Optional[np.ndarray] = None,
+    alpha: float = 0.35,
+) -> np.ndarray:
+    """Alpha-blend Cityscapes semantic classes and dynamic mask `M(x, y)` onto an RGB image (Phase 3.6).
+
+    Args:
+        image_rgb: `(H, W, 3)` uint8 RGB image.
+        semantic_labels: Optional `(H, W)` uint8 Cityscapes trainId map (`255` = unlabeled).
+        dynamic_mask: Optional `(H, W)` bool/uint8 dynamic mask `M(x, y)`.
+        alpha: Blend opacity in `[0.0, 1.0]` (`default = 0.35`).
+
+    Returns:
+        `(H, W, 3)` uint8 RGB image with semantic alpha-blending applied.
+    """
+    a = float(np.clip(alpha, 0.0, 1.0))
+    if a <= 0.0 or (semantic_labels is None and dynamic_mask is None):
+        return image_rgb
+
+    out = image_rgb.astype(np.float32)
+    h, w = out.shape[:2]
+
+    if semantic_labels is not None:
+        lbl = np.asarray(semantic_labels)
+        if lbl.shape == (h, w):
+            color_layer = np.zeros((h, w, 3), dtype=np.float32)
+            painted = np.zeros((h, w), dtype=bool)
+            for cid, color in CITYSCAPES_PALETTE_RGB.items():
+                sel = lbl == cid
+                if np.any(sel):
+                    color_layer[sel] = color
+                    painted |= sel
+            if np.any(painted):
+                # Subtle tint for background/static classes so keypoints stay crisp
+                bg_alpha = a * 0.65
+                out[painted] = (1.0 - bg_alpha) * out[painted] + bg_alpha * color_layer[painted]
+
+    if dynamic_mask is not None:
+        dyn = np.asarray(dynamic_mask, dtype=bool)
+        if dyn.shape == (h, w) and np.any(dyn):
+            dyn_color = np.asarray(DYNAMIC_OVERLAY_COLOR_RGB, dtype=np.float32)
+            out[dyn] = (1.0 - a) * out[dyn] + a * dyn_color
+
+    result = np.clip(out, 0, 255).astype(np.uint8)
+
+    # Draw crisp boundary contour around dynamic objects when OpenCV is available
+    if cv2 is not None and dynamic_mask is not None:
+        dyn_u8 = np.asarray(dynamic_mask, dtype=bool).astype(np.uint8) * 255
+        if dyn_u8.shape == (h, w) and np.any(dyn_u8):
+            contours, _ = cv2.findContours(dyn_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if contours:
+                cv2.drawContours(result, contours, -1, (255, 60, 60), 1, lineType=cv2.LINE_AA)
+
+    return result
 
 
 def align_poses_for_plot(
@@ -74,12 +163,16 @@ def render_feature_overlay(
     kp_status: np.ndarray,
     pts_2d_prev: Optional[np.ndarray] = None,
     show_trails: bool = True,
+    semantic_labels: Optional[np.ndarray] = None,
+    dynamic_mask: Optional[np.ndarray] = None,
+    mask_alpha: float = 0.35,
 ) -> np.ndarray:
-    """Render an RGB image with color-coded keypoints and optical-flow trails (Phase 2.5).
+    """Render an RGB image with optional semantic mask alpha-blending, keypoints, and flow trails.
 
     Color legend:
         - Green: Static inlier (`KP_STATIC_INLIER`)
         - Gray: Geometric RANSAC outlier (`KP_GEOMETRIC_OUTLIER`)
+        - Red tint + contour: Dynamic mask `M(x, y)` (Phase 3.6)
 
     Args:
         image_left: Input grayscale `(H, W)` or BGR/RGB `(H, W, 3)` uint8 image.
@@ -87,6 +180,9 @@ def render_feature_overlay(
         kp_status: `(C,)` integer status codes for each matched keypoint.
         pts_2d_prev: Optional `(C, 2)` previous frame keypoint coordinates for flow trails.
         show_trails: Whether to draw 2-frame optical flow displacement lines.
+        semantic_labels: Optional `(H, W)` uint8 Cityscapes trainId label map.
+        dynamic_mask: Optional `(H, W)` bool/uint8 dynamic mask `M(x, y)`.
+        mask_alpha: Alpha-blending opacity for semantic overlay (`default = 0.35`).
 
     Returns:
         `(H, W, 3)` uint8 RGB image suitable for Streamlit `st.image()` or saving.
@@ -98,6 +194,15 @@ def render_feature_overlay(
         rgb = arr.copy()
     else:
         raise ValueError(f"Unsupported image shape {arr.shape}")
+
+    # Phase 3.6: Alpha-blend semantic classes & dynamic mask underneath keypoints
+    if semantic_labels is not None or dynamic_mask is not None:
+        rgb = blend_semantic_overlay(
+            rgb,
+            semantic_labels=semantic_labels,
+            dynamic_mask=dynamic_mask,
+            alpha=mask_alpha,
+        )
 
     h, w = rgb.shape[:2]
     pts_curr = np.asarray(pts_2d_matched, dtype=np.float64)
