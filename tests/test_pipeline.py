@@ -134,3 +134,82 @@ def test_real_kitti_09_short_slice(tmp_path: Path) -> None:
     assert len(summary.poses_pred) == 5
     assert "rmse" in summary.metrics["ate"]
     assert np.isfinite(summary.metrics["ate"]["rmse"])
+
+
+def test_pipeline_with_semantic_segmenter(tmp_path: Path) -> None:
+    """3.6: Verify StereoVOPipeline integrates SemanticSegmenter, dynamic masks, and telemetry."""
+    from semantic.segmentation import CITYSCAPES_NAME_TO_ID, SegmentationResult
+
+    class _FakeSegmenter:
+        def segment(self, image: np.ndarray, frame_idx: int | None = None) -> SegmentationResult:
+            h, w = image.shape[:2]
+            labels = np.full((h, w), CITYSCAPES_NAME_TO_ID["road"], dtype=np.uint8)
+            conf = np.full((h, w), 0.90, dtype=np.float32)
+            # Dynamic car patch in center
+            labels[60:120, 100:180] = CITYSCAPES_NAME_TO_ID["car"]
+            conf[60:120, 100:180] = 0.85
+            inst = np.zeros((h, w), dtype=np.int32)
+            inst[60:120, 100:180] = 1
+            return SegmentationResult(
+                labels=labels,
+                confidence=conf,
+                instance_ids=inst,
+                latency_ms=5.0,
+                source="online",
+                skipped=False,
+                num_instances=1,
+            )
+
+    seq = _DummySequence(num_frames=4)
+    cfg = load_config(Path("configs/hard_temporal.yaml"))
+    pipeline = StereoVOPipeline(
+        sequence=seq,  # type: ignore[arg-type]
+        cfg=cfg,
+        start_frame=0,
+        end_frame=4,
+        segmenter=_FakeSegmenter(),
+    )
+
+    frames = list(pipeline.step())
+    assert len(frames) == 4
+    for fr in frames:
+        assert fr.semantic_labels is not None
+        assert fr.dynamic_mask is not None and fr.dynamic_mask.any()
+        assert fr.p_dyn is not None
+        assert fr.mask_ratio > 0.0
+        assert not fr.semantic_skipped
+        assert "t_seg" in fr.runtime_ms
+
+    summary = pipeline.run(output_dir=tmp_path)
+    assert "mean_seg_ms" in summary.metrics["runtime"]
+    assert summary.per_frame_records[0]["mask_ratio"] > 0.0
+    assert (tmp_path / "per_frame.csv").exists()
+
+
+def test_render_feature_overlay_with_semantic_blending() -> None:
+    """3.6: Verify render_feature_overlay alpha-blends Cityscapes labels and dynamic mask M(x,y)."""
+    gray = np.full((100, 150), 120, dtype=np.uint8)
+    labels = np.full((100, 150), 255, dtype=np.uint8)
+    labels[50:100, :] = 0  # road
+    labels[20:50, 40:90] = 13  # car
+    dyn_mask = labels == 13
+
+    pts_curr = np.array([[20.0, 80.0]], dtype=np.float64)
+    status = np.array([KP_STATIC_INLIER], dtype=np.int32)
+
+    rgb_plain = render_feature_overlay(gray, pts_curr, status, show_trails=False)
+    rgb_blend = render_feature_overlay(
+        gray,
+        pts_curr,
+        status,
+        show_trails=False,
+        semantic_labels=labels,
+        dynamic_mask=dyn_mask,
+        mask_alpha=0.4,
+    )
+    assert rgb_blend.shape == (100, 150, 3) and rgb_blend.dtype == np.uint8
+    # Dynamic car region should be tinted strongly toward red (R > G, R > B)
+    car_px = rgb_blend[35, 65]
+    assert int(car_px[0]) > int(car_px[1]) + 20
+    # Unlabeled sky region should remain unchanged
+    np.testing.assert_array_equal(rgb_blend[5, 5], rgb_plain[5, 5])

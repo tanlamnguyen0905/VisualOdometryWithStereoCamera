@@ -29,8 +29,11 @@ from stereo_vo.stereo_matching import match_stereo
 from stereo_vo.temporal_matching import match_temporal
 from stereo_vo.triangulation import triangulate_stereo
 
-# Keypoint visualization status codes for frame overlays (Phase 2.5.2)
+# Keypoint visualization status codes for frame overlays (Phase 2.5.2 & Phase 4)
 KP_STATIC_INLIER = 0
+KP_PARKED_CAR_RETAINED = 1
+KP_DYNAMIC_REJECTED = 2
+KP_MOTION_COMPENSATED = 3
 KP_GEOMETRIC_OUTLIER = 4
 
 
@@ -58,6 +61,19 @@ class FrameResult:
     ate_rmse_so_far: float = 0.0
     rpe_step_m: float = 0.0
     runtime_ms: dict[str, float] = field(default_factory=dict)
+    # Phase 3.6 & Phase 4 semantic outputs (None / 0 / False when semantic.enabled is False)
+    semantic_labels: Optional[np.ndarray] = None
+    dynamic_mask: Optional[np.ndarray] = None
+    p_dyn: Optional[np.ndarray] = None
+    mask_ratio: float = 0.0
+    moving_ratio: float = 0.0
+    parked_kept: float = 0.0
+    num_dynamic_rejected: int = 0
+    num_parked_retained: int = 0
+    num_compensated: int = 0
+    w_mean: float = 1.0
+    semantic_skipped: bool = False
+    protected_init_used: bool = False
 
 
 @dataclass
@@ -71,15 +87,16 @@ class PipelineRunSummary:
 
 
 class StereoVOPipeline:
-    """Geometric Stereo Visual Odometry pipeline supporting streaming and batch execution (Phase 2.5).
+    """Stereo Visual Odometry pipeline with optional Semantic Segmentation (Phase 2.5 + 3.6).
 
     Args:
         sequence: Loaded `KittiStereoSequence` instance.
-        cfg: Parsed YAML configuration dictionary (`configs/baseline.yaml`).
+        cfg: Parsed YAML configuration dictionary (`configs/*.yaml`).
         start_frame: Inclusive starting frame index (`default = 0`).
         end_frame: Exclusive ending frame index (`default = len(sequence)`).
-        offline_masks_dir: Reserved for Phase 3 (`FR-12`).
+        offline_masks_dir: Optional root or per-sequence directory for precomputed masks (`FR-12`).
         no_compensation: Reserved for Phase 4 (`FR-17`).
+        segmenter: Optional pre-built `SemanticSegmenter` instance (reused across runs / injected in tests).
     """
 
     def __init__(
@@ -90,6 +107,7 @@ class StereoVOPipeline:
         end_frame: Optional[int] = None,
         offline_masks_dir: Optional[Path] = None,
         no_compensation: bool = False,
+        segmenter: Optional[Any] = None,
     ) -> None:
         self.sequence = sequence
         self.cfg = dict(cfg)
@@ -102,6 +120,20 @@ class StereoVOPipeline:
             )
         self.offline_masks_dir = Path(offline_masks_dir) if offline_masks_dir is not None else None
         self.no_compensation = bool(no_compensation)
+        self._segmenter = segmenter
+        sem_cfg = self.cfg.get("semantic", {}) if isinstance(self.cfg, Mapping) else {}
+        self.semantic_enabled = bool(sem_cfg.get("enabled", False)) if isinstance(sem_cfg, Mapping) else False
+
+    def _resolve_offline_cache_dir(self) -> Optional[Path]:
+        """Resolve per-sequence offline mask cache directory (`data/masks/<seq>`)."""
+        if self.offline_masks_dir is None:
+            return None
+        seq_dir = getattr(self.sequence, "seq_dir", None)
+        if seq_dir is not None:
+            candidate = self.offline_masks_dir / Path(seq_dir).name
+            if candidate.is_dir():
+                return candidate
+        return self.offline_masks_dir
 
     def step(self) -> Iterator[FrameResult]:
         """Execute Stereo VO frame-by-frame, yielding `FrameResult` at each step.
@@ -122,11 +154,76 @@ class StereoVOPipeline:
         pred_history: list[np.ndarray] = []
         gt_history: list[np.ndarray] = []
 
-        # State from frame t-1
+        # Lazy semantic module setup (NFR-3: clean no-op when semantic.enabled is False)
+        seg_engine: Optional[Any] = None
+        build_mask_from_result_fn: Optional[Any] = None
+        compute_mask_ratio_fn: Optional[Any] = None
+        sample_at_fn: Optional[Any] = None
+        compute_reproj_res_fn: Optional[Any] = None
+        filter_dynamic_fn: Optional[Any] = None
+        build_motion_masks_fn: Optional[Any] = None
+        compute_keep_mask_fn: Optional[Any] = None
+        compute_soft_weights_fn: Optional[Any] = None
+        compensate_rigid_objects_fn: Optional[Any] = None
+        extract_bboxes_fn: Optional[Any] = None
+        compute_semantic_depths_fn: Optional[Any] = None
+        regularize_for_tri_fn: Optional[Any] = None
+        ignore_label_val = 255
+        saliency_enabled = bool(self.cfg.get("saliency", {}).get("enabled", False))
+        sem_mode = str(self.cfg.get("semantic", {}).get("mode", "none")).lower().strip()
+        soft_weight_enabled = bool(self.cfg.get("soft_weight", {}).get("enabled", False))
+        motion_comp_enabled = (not self.no_compensation) and bool(
+            self.cfg.get("motion_comp", {}).get("enabled", False)
+        )
+        depth_prior_enabled = bool(self.cfg.get("depth_prior", {}).get("enabled", False))
+
+        if self.semantic_enabled:
+            from semantic.dynamic_mask import build_mask_from_result, mask_ratio as _mask_ratio, sample_at
+            from semantic.segmentation import IGNORE_LABEL, SemanticSegmenter
+            from semantic.temporal_filter import (
+                build_motion_masks,
+                compute_reprojection_residuals,
+                filter_dynamic,
+            )
+            from semantic_vo.depth_prior import (
+                compute_semantic_depths,
+                extract_bboxes_from_instances,
+                regularize_for_triangulation,
+            )
+            from semantic_vo.hard_filter import compute_keep_mask
+            from semantic_vo.motion_compensation import compensate_rigid_objects
+            from semantic_vo.soft_weighting import weights as compute_soft_weights
+
+            build_mask_from_result_fn = build_mask_from_result
+            compute_mask_ratio_fn = _mask_ratio
+            sample_at_fn = sample_at
+            compute_reproj_res_fn = compute_reprojection_residuals
+            filter_dynamic_fn = filter_dynamic
+            build_motion_masks_fn = build_motion_masks
+            compute_keep_mask_fn = compute_keep_mask
+            compute_soft_weights_fn = compute_soft_weights
+            compensate_rigid_objects_fn = compensate_rigid_objects
+            extract_bboxes_fn = extract_bboxes_from_instances
+            compute_semantic_depths_fn = compute_semantic_depths
+            regularize_for_tri_fn = regularize_for_triangulation
+            ignore_label_val = IGNORE_LABEL
+
+            if self._segmenter is not None:
+                seg_engine = self._segmenter
+            else:
+                cache_dir = self._resolve_offline_cache_dir()
+                seg_engine = SemanticSegmenter(self.cfg, offline_dir=cache_dir)
+                self._segmenter = seg_engine
+
+        # State from frames t-1 and t-2 (for FR-14 3-frame temporal consistency check)
         pts3d_prev = np.empty((0, 3), dtype=np.float64)
         pts2d_prev = np.empty((0, 2), dtype=np.float64)
         desc_prev: Optional[np.ndarray] = None
+        p_dyn_prev: Optional[np.ndarray] = None
         T_prev_rel = np.eye(4, dtype=np.float64)
+        T_global_prev2: Optional[np.ndarray] = None
+        landmark_t2_pts3d = np.empty((0, 3), dtype=np.float64)
+        landmark_t2_valid = np.empty((0,), dtype=bool)
 
         for idx in range(self.start_frame, self.end_frame):
             t_frame_start = time.perf_counter()
@@ -138,9 +235,45 @@ class StereoVOPipeline:
             if frame_pair.pose_gt is not None and gt_origin_inv is not None:
                 pose_gt_rel = gt_origin_inv @ frame_pair.pose_gt
 
+            # 0) Semantic Segmentation & Dynamic Mask (FR-10..FR-13, Phase 3.6)
+            t_seg = 0.0
+            sem_labels_map: Optional[np.ndarray] = None
+            inst_ids_curr: Optional[np.ndarray] = None
+            dyn_mask_curr: Optional[np.ndarray] = None
+            conf_curr: Optional[np.ndarray] = None
+            p_dyn_curr: Optional[np.ndarray] = None
+            m_ratio = 0.0
+            moving_ratio = 0.0
+            parked_kept = 0.0
+            num_dynamic_rejected = 0
+            num_parked_retained = 0
+            num_compensated = 0
+            w_mean = 1.0
+            sem_skipped = False
+            bboxes_curr: list[dict[str, Any]] = []
+
+            if self.semantic_enabled and seg_engine is not None and build_mask_from_result_fn is not None:
+                t0 = time.perf_counter()
+                seg_res = seg_engine.segment(img_l, frame_idx=idx)
+                t_seg = (time.perf_counter() - t0) * 1000.0
+                dyn_mask_curr, conf_curr, p_dyn_curr = build_mask_from_result_fn(seg_res, self.cfg)
+                m_ratio = float(compute_mask_ratio_fn(dyn_mask_curr))
+                sem_skipped = bool(seg_res.skipped)
+                sem_labels_map = None if sem_skipped else seg_res.labels
+                inst_ids_curr = None if sem_skipped else seg_res.instance_ids
+                if (
+                    depth_prior_enabled
+                    and not sem_skipped
+                    and sem_labels_map is not None
+                    and inst_ids_curr is not None
+                    and extract_bboxes_fn is not None
+                ):
+                    bboxes_curr = extract_bboxes_fn(sem_labels_map, inst_ids_curr, self.cfg)
+
             # 1) Feature Extraction (FR-4, FR-5)
             t0 = time.perf_counter()
-            kpts_l, desc_l, _ = extract(img_l, self.cfg, P_dyn=None)
+            p_dyn_for_saliency = p_dyn_curr if (saliency_enabled and not sem_skipped) else None
+            kpts_l, desc_l, _ = extract(img_l, self.cfg, P_dyn=p_dyn_for_saliency)
             kpts_r, desc_r, _ = extract(img_r, self.cfg, P_dyn=None)
             t_feat = (time.perf_counter() - t0) * 1000.0
 
@@ -162,6 +295,8 @@ class StereoVOPipeline:
                 disparities=stereo_m["disparities"],
                 calib=calib,
                 cfg=self.cfg,
+                depth_prior_fn=regularize_for_tri_fn if (depth_prior_enabled and bboxes_curr) else None,
+                semantic_bboxes=bboxes_curr if (depth_prior_enabled and bboxes_curr) else None,
             )
             valid_stereo_idx_l = stereo_m["idx_l"][tri_curr["valid_indices"]]
             pts3d_curr = tri_curr["pts_3d"]
@@ -176,6 +311,10 @@ class StereoVOPipeline:
                 pts3d_prev = pts3d_curr
                 pts2d_prev = pts2d_curr_stereo
                 desc_prev = desc_curr_stereo
+                p_dyn_prev = p_dyn_curr if not sem_skipped else None
+                landmark_t2_pts3d = np.zeros((len(pts3d_curr), 3), dtype=np.float64)
+                landmark_t2_valid = np.zeros(len(pts3d_curr), dtype=bool)
+                T_global_prev2 = None
 
                 pred_history.append(T_global.copy())
                 if pose_gt_rel is not None:
@@ -205,6 +344,7 @@ class StereoVOPipeline:
                     rpe_step_m=0.0,
                     runtime_ms={
                         "t_feat": t_feat,
+                        "t_seg": t_seg,
                         "t_match": t_match_stereo,
                         "t_tri": t_tri,
                         "t_pose": 0.0,
@@ -212,10 +352,30 @@ class StereoVOPipeline:
                         "t_total": t_total,
                         "fps": fps,
                     },
+                    semantic_labels=sem_labels_map,
+                    dynamic_mask=dyn_mask_curr,
+                    p_dyn=p_dyn_curr,
+                    mask_ratio=m_ratio,
+                    moving_ratio=0.0,
+                    parked_kept=m_ratio if sem_mode in ("hard_temporal", "soft_weight", "motion_comp") else 0.0,
+                    num_dynamic_rejected=0,
+                    num_parked_retained=0,
+                    num_compensated=0,
+                    w_mean=1.0,
+                    semantic_skipped=sem_skipped,
+                    protected_init_used=False,
                 )
                 continue
 
             # 3) Temporal Matching between t-1 3D landmarks and frame t 2D keypoints (FR-8)
+            # In M2-mask / M2 / M2b / M3 modes, defer dynamic handling to temporal_filter,
+            # hard_filter, soft_weighting, or motion_compensation.
+            use_semantic_stage = (
+                self.semantic_enabled
+                and not sem_skipped
+                and dyn_mask_curr is not None
+                and sem_mode in ("mask_only", "hard_temporal", "soft_weight", "motion_comp")
+            )
             t0 = time.perf_counter()
             temp_m = match_temporal(
                 pts3d_prev=pts3d_prev,
@@ -224,10 +384,14 @@ class StereoVOPipeline:
                 kpts_curr=kpts_l,
                 desc_curr=desc_l,
                 cfg=self.cfg,
+                P_dyn_prev=None if use_semantic_stage else p_dyn_prev,
+                P_dyn_curr=None if (use_semantic_stage or sem_skipped) else p_dyn_curr,
             )
             t_match_temp = (time.perf_counter() - t0) * 1000.0
             t_match = t_match_stereo + t_match_temp
 
+            m_idx_prev = temp_m["idx_prev"]
+            m_idx_curr = temp_m["idx_curr"]
             m_pts3d = temp_m["pts_3d"]
             m_pts2d_prev = temp_m["pts_2d_prev"]
             m_pts2d_curr = temp_m["pts_2d_curr"]
@@ -235,33 +399,216 @@ class StereoVOPipeline:
 
             kp_status = np.full(n_temp, KP_STATIC_INLIER, dtype=np.int32)
 
+            # Sample Cityscapes labels at matched keypoints for FR-9 Protected RANSAC Init
+            sem_labels_matched: Optional[np.ndarray] = None
+            if sem_labels_map is not None and sample_at_fn is not None and n_temp > 0:
+                sem_labels_matched = sample_at_fn(sem_labels_map, m_pts2d_curr, fill_value=ignore_label_val)
+
+            # 3.5) Selective Temporal Consistency Check (FR-14), Hard Filter (FR-15),
+            #      Soft-Weighting (FR-16) & ICP Motion Compensation (FR-17)
+            keep_mask = np.ones(n_temp, dtype=bool)
+            on_dyn_kpts = np.zeros(n_temp, dtype=bool)
+            is_moving_kpts = np.zeros(n_temp, dtype=bool)
+            comp_mask = np.zeros(n_temp, dtype=bool)
+            soft_weights_kpts: Optional[np.ndarray] = None
+            comp_pts3d: Optional[np.ndarray] = None
+            comp_pts2d: Optional[np.ndarray] = None
+            comp_weights: Optional[np.ndarray] = None
+
+            if (
+                use_semantic_stage
+                and n_temp > 0
+                and dyn_mask_curr is not None
+                and sample_at_fn is not None
+                and compute_keep_mask_fn is not None
+            ):
+                on_dyn_kpts = sample_at_fn(dyn_mask_curr, m_pts2d_curr, fill_value=False).astype(bool)
+
+                if sem_mode == "mask_only":
+                    # M2-mask (DS-SLAM / DynaSLAM blind deletion): drop all M == 1
+                    keep_mask = compute_keep_mask_fn(
+                        m_pts2d_curr, dyn_mask_curr, None, self.cfg, apply_dilation=False
+                    )
+                    moving_ratio = m_ratio
+                    parked_kept = 0.0
+                elif (
+                    sem_mode in ("hard_temporal", "soft_weight", "motion_comp")
+                    and compute_reproj_res_fn is not None
+                    and filter_dynamic_fn is not None
+                    and build_motion_masks_fn is not None
+                ):
+                    # M2 / M2b / M3: estimate static-anchor pose first, then check 3-frame reprojection
+                    # residuals (t-2..t) so parked cars are separated from moving vehicles.
+                    static_cand = ~on_dyn_kpts
+                    T_rel_init = T_prev_rel.copy()
+                    if int(np.sum(static_cand)) >= 6:
+                        static_lbls = sem_labels_matched[static_cand] if sem_labels_matched is not None else None
+                        _, _, _, init_det = estimate_pose(
+                            pts3d=m_pts3d[static_cand],
+                            pts2d=m_pts2d_curr[static_cand],
+                            K=K,
+                            W=None,
+                            cfg=self.cfg,
+                            semantic_labels=static_lbls,
+                            return_details=True,
+                        )
+                        if init_det.get("success", False) and float(np.linalg.norm(init_det["pose_4x4"][:3, 3])) <= 6.0:
+                            T_rel_init = init_det["pose_4x4"]
+
+                    T_global_init = T_global @ T_rel_init
+                    T_curr_from_t1 = np.linalg.inv(T_rel_init)
+                    residuals = compute_reproj_res_fn(m_pts3d, m_pts2d_curr, T_curr_from_t1, K)
+
+                    # Upgrade to exact 3-frame residual e = ||pi(T_{t<-t-2} X_{t-2}) - x_t|| where available
+                    if T_global_prev2 is not None and len(landmark_t2_valid) == len(pts3d_prev):
+                        has_t2 = landmark_t2_valid[m_idx_prev]
+                        if np.any(has_t2):
+                            T_curr_from_t2 = np.linalg.inv(T_global_init) @ T_global_prev2
+                            residuals[has_t2] = compute_reproj_res_fn(
+                                landmark_t2_pts3d[m_idx_prev[has_t2]],
+                                m_pts2d_curr[has_t2],
+                                T_curr_from_t2,
+                                K,
+                            )
+
+                    is_moving_kpts = filter_dynamic_fn(
+                        dyn_mask_curr,
+                        residuals,
+                        self.cfg,
+                        pts2d=m_pts2d_curr,
+                        instance_ids=inst_ids_curr,
+                    )
+                    M_moving, M_parked = build_motion_masks_fn(
+                        dyn_mask_curr,
+                        m_pts2d_curr,
+                        is_moving_kpts,
+                        instance_ids=inst_ids_curr,
+                        dilation=0,
+                    )
+                    moving_ratio = float(compute_mask_ratio_fn(M_moving))
+                    parked_kept = float(compute_mask_ratio_fn(M_parked))
+
+                    if sem_mode == "hard_temporal":
+                        # M2: hard-drop moving dynamic keypoints, keep parked cars 100%
+                        keep_mask = compute_keep_mask_fn(
+                            m_pts2d_curr, dyn_mask_curr, is_moving_kpts, self.cfg, apply_dilation=False
+                        )
+                    elif sem_mode in ("soft_weight", "motion_comp") and compute_soft_weights_fn is not None:
+                        # M2b / M3 (FR-16): preserve feature count and assign continuous weights W
+                        keep_mask = np.ones(n_temp, dtype=bool)
+                        if soft_weight_enabled:
+                            soft_weights_kpts = compute_soft_weights_fn(
+                                C=conf_curr,
+                                labels=sem_labels_map,
+                                is_moving=is_moving_kpts,
+                                cfg=self.cfg,
+                                pts2d=m_pts2d_curr,
+                            )
+                            w_mean = float(np.mean(soft_weights_kpts)) if len(soft_weights_kpts) > 0 else 1.0
+
+                        # M3 (FR-17): Per-object 6-DoF ICP motion compensation -> pseudo-static BA term
+                        if (
+                            sem_mode == "motion_comp"
+                            and motion_comp_enabled
+                            and compensate_rigid_objects_fn is not None
+                            and inst_ids_curr is not None
+                            and sem_labels_matched is not None
+                            and np.any(is_moving_kpts)
+                        ):
+                            kp_to_stereo_curr = {
+                                int(kp_id): pos for pos, kp_id in enumerate(valid_stereo_idx_l)
+                            }
+                            m_pts3d_curr_valid = np.zeros((n_temp, 3), dtype=np.float64)
+                            m_has_curr_3d = np.zeros(n_temp, dtype=bool)
+                            for k_m in range(n_temp):
+                                s_pos = kp_to_stereo_curr.get(int(m_idx_curr[k_m]))
+                                if s_pos is not None:
+                                    m_pts3d_curr_valid[k_m] = pts3d_curr[s_pos]
+                                    m_has_curr_3d[k_m] = True
+
+                            inst_kpts = sample_at_fn(inst_ids_curr, m_pts2d_curr, fill_value=0).astype(np.int32)
+                            comp_res = compensate_rigid_objects_fn(
+                                m_pts3d_prev=m_pts3d,
+                                m_pts2d_curr=m_pts2d_curr,
+                                m_pts3d_curr_valid=m_pts3d_curr_valid,
+                                m_has_curr_3d=m_has_curr_3d,
+                                is_moving=is_moving_kpts,
+                                instance_ids_kpts=inst_kpts,
+                                class_ids_kpts=sem_labels_matched.astype(np.int32),
+                                T_rel_init=T_rel_init,
+                                cfg=self.cfg,
+                                base_weights=soft_weights_kpts,
+                            )
+                            comp_mask = comp_res["comp_mask"]
+                            num_compensated = int(np.sum(comp_mask))
+                            if num_compensated > 0:
+                                comp_pts3d = comp_res["pts3d_comp"]
+                                comp_pts2d = comp_res["pts2d_comp"]
+                                comp_weights = comp_res["weights_comp"]
+                                # Route compensated points exclusively into Hybrid BA's compensated term
+                                keep_mask = ~comp_mask
+
+                num_dynamic_rejected = int(np.sum((~keep_mask) & (~comp_mask)))
+                kp_status[(~keep_mask) & (~comp_mask)] = KP_DYNAMIC_REJECTED
+                if np.any(comp_mask):
+                    kp_status[comp_mask] = KP_MOTION_COMPENSATED
+
             # 4) Pose Estimation & Bundle Adjustment (FR-9, FR-20, FR-21)
             t0 = time.perf_counter()
-            if n_temp >= 6:
-                _, _, inlier_mask_full, details = estimate_pose(
-                    pts3d=m_pts3d,
-                    pts2d=m_pts2d_curr,
+            protected_init_used = False
+            n_kept = int(np.sum(keep_mask))
+            inlier_mask_full = np.zeros(n_temp, dtype=bool)
+            if n_kept >= 6:
+                kept_lbls = sem_labels_matched[keep_mask] if sem_labels_matched is not None else None
+                kept_weights = soft_weights_kpts[keep_mask] if soft_weights_kpts is not None else None
+                kept_d_sem: Optional[np.ndarray] = None
+                if depth_prior_enabled and bboxes_curr and compute_semantic_depths_fn is not None:
+                    kept_d_sem, _ = compute_semantic_depths_fn(
+                        m_pts2d_curr[keep_mask],
+                        bboxes_curr,
+                        calib.f,
+                        self.cfg,
+                        fallback_depths=m_pts3d[keep_mask, 2],
+                    )
+                _, _, inlier_sub, details = estimate_pose(
+                    pts3d=m_pts3d[keep_mask],
+                    pts2d=m_pts2d_curr[keep_mask],
                     K=K,
-                    W=None,
+                    W=kept_weights,
                     cfg=self.cfg,
+                    semantic_labels=kept_lbls,
+                    compensated_pts3d=comp_pts3d,
+                    compensated_pts2d=comp_pts2d,
+                    compensated_weights=comp_weights,
+                    depths_semantic=kept_d_sem,
                     return_details=True,
                 )
                 pose_rel = details["pose_4x4"]
+                protected_init_used = bool(details.get("protected_init_used", False))
                 step_norm = float(np.linalg.norm(pose_rel[:3, 3]))
                 if not details.get("success", False) or step_norm > 6.0:
                     pose_rel = T_prev_rel.copy()
                 else:
                     T_prev_rel = pose_rel.copy()
 
-                kp_status[~inlier_mask_full] = KP_GEOMETRIC_OUTLIER
+                inlier_mask_full[keep_mask] = inlier_sub
+                if np.any(comp_mask):
+                    inlier_mask_full[comp_mask] = True
+                kp_status[keep_mask & (~inlier_mask_full)] = KP_GEOMETRIC_OUTLIER
+                moving_outliers = keep_mask & on_dyn_kpts & is_moving_kpts & (~inlier_mask_full)
+                if np.any(moving_outliers):
+                    kp_status[moving_outliers] = KP_DYNAMIC_REJECTED
+                parked_inliers = keep_mask & on_dyn_kpts & (~is_moving_kpts) & inlier_mask_full
+                if np.any(parked_inliers):
+                    kp_status[parked_inliers] = KP_PARKED_CAR_RETAINED
+                    num_parked_retained = int(np.sum(parked_inliers))
                 hess_cond = float(details.get("hessian_cond", 1.0))
                 hess_rank = int(details.get("hessian_rank", 6))
-                reproj_errs = details.get("reproj_errors", np.zeros(n_temp))
-                mean_reproj = float(np.mean(reproj_errs[inlier_mask_full])) if np.any(inlier_mask_full) else 0.0
+                reproj_errs = details.get("reproj_errors", np.zeros(n_kept))
+                mean_reproj = float(np.mean(reproj_errs[inlier_sub])) if np.any(inlier_sub) else 0.0
             else:
                 pose_rel = T_prev_rel.copy()
-                inlier_mask_full = np.zeros(n_temp, dtype=bool)
-                kp_status[:] = KP_GEOMETRIC_OUTLIER
+                kp_status[keep_mask] = KP_GEOMETRIC_OUTLIER
                 hess_cond = float("inf")
                 hess_rank = 0
                 mean_reproj = 0.0
@@ -270,7 +617,8 @@ class StereoVOPipeline:
             t_pose = t_pose_ba * 0.65
             t_ba = t_pose_ba * 0.35
 
-            # Accumulate global trajectory pose
+            # Shift t-2 pose before accumulating T_global(t)
+            T_global_prev2 = T_global.copy()
             T_global = T_global @ pose_rel
             pred_history.append(T_global.copy())
 
@@ -289,11 +637,23 @@ class StereoVOPipeline:
                     ate_res = compute_ate(gt_arr, pred_arr, align=align_mode)
                     ate_rmse_so_far = float(ate_res["rmse"])
 
-            # Update reference state for next frame
+            # Update reference state & 3-frame landmark ancestry for next frame (t+1)
             if len(pts3d_curr) >= 6:
+                next_t2_pts3d = np.zeros((len(pts3d_curr), 3), dtype=np.float64)
+                next_t2_valid = np.zeros(len(pts3d_curr), dtype=bool)
+                if n_temp > 0 and len(valid_stereo_idx_l) > 0:
+                    kp_to_stereo = {int(kp_id): pos for pos, kp_id in enumerate(valid_stereo_idx_l)}
+                    for k_m in range(n_temp):
+                        s_pos = kp_to_stereo.get(int(m_idx_curr[k_m]))
+                        if s_pos is not None:
+                            next_t2_pts3d[s_pos] = m_pts3d[k_m]
+                            next_t2_valid[s_pos] = True
                 pts3d_prev = pts3d_curr
                 pts2d_prev = pts2d_curr_stereo
                 desc_prev = desc_curr_stereo
+                landmark_t2_pts3d = next_t2_pts3d
+                landmark_t2_valid = next_t2_valid
+            p_dyn_prev = p_dyn_curr if not sem_skipped else None
 
             t_total = (time.perf_counter() - t_frame_start) * 1000.0
             fps = 1000.0 / max(t_total, 1e-3)
@@ -320,6 +680,7 @@ class StereoVOPipeline:
                 rpe_step_m=rpe_step_m,
                 runtime_ms={
                     "t_feat": t_feat,
+                    "t_seg": t_seg,
                     "t_match": t_match,
                     "t_tri": t_tri,
                     "t_pose": t_pose,
@@ -327,6 +688,18 @@ class StereoVOPipeline:
                     "t_total": t_total,
                     "fps": fps,
                 },
+                semantic_labels=sem_labels_map,
+                dynamic_mask=dyn_mask_curr,
+                p_dyn=p_dyn_curr,
+                mask_ratio=m_ratio,
+                moving_ratio=moving_ratio,
+                parked_kept=parked_kept,
+                num_dynamic_rejected=num_dynamic_rejected,
+                num_parked_retained=num_parked_retained,
+                num_compensated=num_compensated,
+                w_mean=w_mean,
+                semantic_skipped=sem_skipped,
+                protected_init_used=protected_init_used,
             )
 
     def run(self, output_dir: Optional[Path] = None) -> PipelineRunSummary:
@@ -361,7 +734,17 @@ class StereoVOPipeline:
                     "mean_reproj_error": round(res.mean_reproj_error, 4),
                     "ate_rmse_so_far": round(res.ate_rmse_so_far, 4),
                     "rpe_step_m": round(res.rpe_step_m, 4),
+                    "mask_ratio": round(res.mask_ratio, 5),
+                    "moving_ratio": round(res.moving_ratio, 5),
+                    "parked_kept": round(res.parked_kept, 5),
+                    "num_dynamic_rejected": res.num_dynamic_rejected,
+                    "num_parked_retained": res.num_parked_retained,
+                    "num_compensated": res.num_compensated,
+                    "w_mean": round(res.w_mean, 4),
+                    "semantic_skipped": res.semantic_skipped,
+                    "protected_init_used": res.protected_init_used,
                     "t_feat_ms": round(res.runtime_ms.get("t_feat", 0.0), 3),
+                    "t_seg_ms": round(res.runtime_ms.get("t_seg", 0.0), 3),
                     "t_match_ms": round(res.runtime_ms.get("t_match", 0.0), 3),
                     "t_tri_ms": round(res.runtime_ms.get("t_tri", 0.0), 3),
                     "t_pose_ms": round(res.runtime_ms.get("t_pose", 0.0), 3),
@@ -405,6 +788,7 @@ class StereoVOPipeline:
             "mean_total_ms": round(mean_total_ms, 3),
             "mean_fps": round(mean_fps, 2),
             "mean_feat_ms": round(float(np.mean([r["t_feat_ms"] for r in per_frame_records])), 3) if per_frame_records else 0.0,
+            "mean_seg_ms": round(float(np.mean([r["t_seg_ms"] for r in per_frame_records])), 3) if per_frame_records else 0.0,
             "mean_match_ms": round(float(np.mean([r["t_match_ms"] for r in per_frame_records])), 3) if per_frame_records else 0.0,
             "mean_tri_ms": round(float(np.mean([r["t_tri_ms"] for r in per_frame_records])), 3) if per_frame_records else 0.0,
             "mean_pose_ms": round(float(np.mean([r["t_pose_ms"] for r in per_frame_records])), 3) if per_frame_records else 0.0,
