@@ -192,3 +192,45 @@ def test_pose_estimation_protected_ransac_and_hybrid_ba() -> None:
     assert np.sum(inliers[:n_static]) >= 55
     assert np.sum(inliers[n_static:]) == 0
 
+
+def test_pose_estimation_guards_against_degenerate_protected_subset() -> None:
+    """Regression (KITTI 00 frame 203): tiny/noisy protected road patch must not collapse EPNP inliers."""
+    calib = _make_dummy_calib()
+    rng = np.random.default_rng(123)
+
+    rvec_true = np.array([0.005, -0.02, 0.002], dtype=np.float64)
+    tvec_true = np.array([0.05, -0.02, -0.85], dtype=np.float64)
+
+    # 60 rich 3D static background points (vegetation/terrain -> not in protected_classes)
+    X_bg = np.column_stack(
+        (rng.uniform(-12.0, 12.0, 60), rng.uniform(-4.0, 4.0, 60), rng.uniform(6.0, 40.0, 60))
+    )
+    x_bg = project_points(X_bg, rvec_true, tvec_true, calib.K)
+
+    # 8 coplanar road points with slight noise (below the 12-point protected minimum)
+    X_road = np.column_stack(
+        (rng.uniform(-2.0, 2.0, 8), np.full(8, 1.65), rng.uniform(8.0, 15.0, 8))
+    )
+    x_road = project_points(X_road, rvec_true, tvec_true, calib.K) + rng.normal(0.0, 0.2, (8, 2))
+
+    pts3d = np.vstack([X_bg, X_road])
+    pts2d = np.vstack([x_bg, x_road])
+    labels = [8] * 60 + [0] * 8  # 8=vegetation, 0=road
+
+    cfg = {
+        "ransac": {
+            "iters": 500,
+            "reproj_thresh": 2.0,
+            "confidence": 0.999,
+            "protected_classes": ["road", "building", "pole"],
+        }
+    }
+    R_est, t_est, inliers, details = estimate(
+        pts3d=pts3d, pts2d=pts2d, K=calib.K, W=None, cfg=cfg, semantic_labels=labels, return_details=True
+    )
+
+    assert details["success"] is True
+    assert int(np.sum(inliers)) >= 60
+    assert details["hessian_cond"] < 1e6
+    assert np.allclose(t_est, tvec_true, atol=2e-2)
+

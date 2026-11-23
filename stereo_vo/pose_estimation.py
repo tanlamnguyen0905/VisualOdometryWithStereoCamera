@@ -373,19 +373,22 @@ def estimate(
             weights_1d = w_arr.reshape(-1)
 
     # FR-9: Protected RANSAC initialization on {Road, Building, Pole}
+    # Require >= 12 protected points (>= 8 inliers) to avoid coplanar road PnP degeneracy.
     protected_init_used = False
-    rvec_guess: Optional[np.ndarray] = None
-    tvec_guess: Optional[np.ndarray] = None
+    prot_mask = np.zeros(n, dtype=bool)
+    r_prot_cand: Optional[np.ndarray] = None
+    t_prot_cand: Optional[np.ndarray] = None
+    inl_prot_all: Optional[np.ndarray] = None
+    n_prot_support = 0
 
     if semantic_labels is not None and len(semantic_labels) == n:
-        prot_mask = np.zeros(n, dtype=bool)
         for idx, lbl in enumerate(semantic_labels):
             if isinstance(lbl, (int, np.integer)) and int(lbl) in protected_ids:
                 prot_mask[idx] = True
             elif isinstance(lbl, str) and lbl.lower().strip() in protected_names:
                 prot_mask[idx] = True
 
-        if int(np.sum(prot_mask)) >= 6:
+        if int(np.sum(prot_mask)) >= 12:
             ok_prot, r_prot, t_prot, inl_prot = _solve_pnp_ransac(
                 pts3d=p3d[prot_mask],
                 pts2d=p2d[prot_mask],
@@ -394,22 +397,49 @@ def estimate(
                 reproj_thresh=reproj_thresh,
                 confidence=confidence,
             )
-            if ok_prot and int(np.sum(inl_prot)) >= 4:
-                protected_init_used = True
-                rvec_guess = r_prot
-                tvec_guess = t_prot
+            if ok_prot and int(np.sum(inl_prot)) >= 8:
+                proj_prot = project_points(p3d, r_prot, t_prot, K)
+                errs_prot = np.linalg.norm(proj_prot - p2d, axis=1)
+                cand_inliers = np.isfinite(errs_prot) & (errs_prot <= reproj_thresh)
+                if int(np.sum(cand_inliers)) >= 8:
+                    r_prot_cand = r_prot
+                    t_prot_cand = t_prot
+                    inl_prot_all = cand_inliers
+                    n_prot_support = int(np.sum(cand_inliers & prot_mask))
 
-    # Full RANSAC verification across all candidate correspondences (FR-20: never replace RANSAC)
-    ok, rvec, tvec, inlier_mask = _solve_pnp_ransac(
+    # Full global EPNP RANSAC across all candidate correspondences (FR-20: never replace RANSAC)
+    ok_epnp, r_epnp, t_epnp, inl_epnp = _solve_pnp_ransac(
         pts3d=p3d,
         pts2d=p2d,
         K=K,
         iters=iters,
         reproj_thresh=reproj_thresh,
         confidence=confidence,
-        rvec_init=rvec_guess,
-        tvec_init=tvec_guess,
     )
+
+    # Select between Protected Init and Global EPNP:
+    # - Prefer Protected Init when it defeats a dynamic-cluster hijack (higher protected static support)
+    #   or achieves comparable/better global inlier consensus without coplanar collapse.
+    # - Reject Protected Init if it suffers coplanar degeneracy (total inliers collapse vs. EPNP).
+    ok = ok_epnp
+    rvec = r_epnp
+    tvec = t_epnp
+    inlier_mask = inl_epnp
+
+    if r_prot_cand is not None and t_prot_cand is not None and inl_prot_all is not None:
+        n_all_prot = int(np.sum(inl_prot_all))
+        n_all_epnp = int(np.sum(inl_epnp)) if ok_epnp else 0
+        n_prot_in_epnp = int(np.sum(inl_epnp & prot_mask)) if ok_epnp else 0
+
+        epnp_hijacked_by_dynamic = n_prot_support > int(max(8, 1.25 * n_prot_in_epnp))
+        prot_is_healthy = (not ok_epnp) or (n_all_prot >= int(0.85 * n_all_epnp))
+
+        if epnp_hijacked_by_dynamic or prot_is_healthy:
+            ok = True
+            rvec = r_prot_cand
+            tvec = t_prot_cand
+            inlier_mask = inl_prot_all
+            protected_init_used = True
 
     if not ok or int(np.sum(inlier_mask)) < 4:
         R_id = np.eye(3, dtype=np.float64)
