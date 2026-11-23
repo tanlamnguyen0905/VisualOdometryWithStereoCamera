@@ -24,6 +24,9 @@ _EXPORTS: dict[str, str] = {
     "mask_ratio": "semantic.dynamic_mask",
     "sample_at": "semantic.dynamic_mask",
     "summarize_classes": "semantic.dynamic_mask",
+    "build_motion_masks": "semantic.temporal_filter",
+    "compute_reprojection_residuals": "semantic.temporal_filter",
+    "filter_dynamic": "semantic.temporal_filter",
 }
 
 __all__ = sorted(_EXPORTS)
