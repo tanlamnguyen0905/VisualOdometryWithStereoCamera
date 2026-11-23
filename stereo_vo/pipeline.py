@@ -9,8 +9,11 @@ Implements Phase 2.5.1 (FR-4..FR-9, FR-20..FR-26, IR-1..IR-3):
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import json
+import queue
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -135,8 +138,12 @@ class StereoVOPipeline:
                 return candidate
         return self.offline_masks_dir
 
-    def step(self) -> Iterator[FrameResult]:
+    def step(self, live_ate_interval: int = 1) -> Iterator[FrameResult]:
         """Execute Stereo VO frame-by-frame, yielding `FrameResult` at each step.
+
+        Args:
+            live_ate_interval: Recompute `ate_rmse_so_far` every N frames (`0` disables per-frame
+                live ATE, `1` computes every frame for live UI).
 
         Yields:
             `FrameResult` containing current pose, matched keypoints, status labels,
@@ -225,11 +232,60 @@ class StereoVOPipeline:
         landmark_t2_pts3d = np.empty((0, 3), dtype=np.float64)
         landmark_t2_valid = np.empty((0,), dtype=bool)
 
-        for idx in range(self.start_frame, self.end_frame):
+        last_ate_rmse = 0.0
+        feat_pool = ThreadPoolExecutor(max_workers=2)
+
+        # Async background I/O prefetch (PNG decoding + offline .npz cache decompression)
+        prefetch_q: queue.Queue[Any] = queue.Queue(maxsize=4)
+        stop_evt = threading.Event()
+        can_prefetch_cache = (
+            self.semantic_enabled
+            and seg_engine is not None
+            and hasattr(seg_engine, "load_cached")
+            and getattr(seg_engine, "offline_dir", None) is not None
+        )
+
+        def _prefetch_worker() -> None:
+            try:
+                for p_idx in range(self.start_frame, self.end_frame):
+                    if stop_evt.is_set():
+                        return
+                    fp = self.sequence[p_idx]
+                    cached_res = seg_engine.load_cached(p_idx) if can_prefetch_cache else None
+                    while not stop_evt.is_set():
+                        try:
+                            prefetch_q.put((p_idx, fp, cached_res), timeout=0.05)
+                            break
+                        except queue.Full:
+                            continue
+            except BaseException as exc:
+                prefetch_q.put(("__ERR__", exc, None))
+            finally:
+                while not stop_evt.is_set():
+                    try:
+                        prefetch_q.put(None, timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
+
+        prefetch_thread = threading.Thread(target=_prefetch_worker, daemon=True)
+        prefetch_thread.start()
+
+        try:
+          while True:
+            item = prefetch_q.get()
+            if item is None:
+                break
+            if item[0] == "__ERR__":
+                raise item[1]
+            idx, frame_pair, prefetched_seg = item
             t_frame_start = time.perf_counter()
-            frame_pair = self.sequence[idx]
             img_l = frame_pair.image_left
             img_r = frame_pair.image_right
+
+            # Kick off right-image feature extraction immediately so CPU overlaps with GPU YOLO
+            t_feat_r_start = time.perf_counter()
+            fut_r = feat_pool.submit(extract, img_r, self.cfg, None)
 
             pose_gt_rel: Optional[np.ndarray] = None
             if frame_pair.pose_gt is not None and gt_origin_inv is not None:
@@ -254,7 +310,10 @@ class StereoVOPipeline:
 
             if self.semantic_enabled and seg_engine is not None and build_mask_from_result_fn is not None:
                 t0 = time.perf_counter()
-                seg_res = seg_engine.segment(img_l, frame_idx=idx)
+                if prefetched_seg is not None:
+                    seg_res = prefetched_seg
+                else:
+                    seg_res = seg_engine.segment(img_l, frame_idx=idx)
                 t_seg = (time.perf_counter() - t0) * 1000.0
                 dyn_mask_curr, conf_curr, p_dyn_curr = build_mask_from_result_fn(seg_res, self.cfg)
                 m_ratio = float(compute_mask_ratio_fn(dyn_mask_curr))
@@ -270,11 +329,12 @@ class StereoVOPipeline:
                 ):
                     bboxes_curr = extract_bboxes_fn(sem_labels_map, inst_ids_curr, self.cfg)
 
-            # 1) Feature Extraction (FR-4, FR-5)
+            # 1) Feature Extraction (FR-4, FR-5) — img_r was launched before seg; now run img_l concurrently
             t0 = time.perf_counter()
             p_dyn_for_saliency = p_dyn_curr if (saliency_enabled and not sem_skipped) else None
-            kpts_l, desc_l, _ = extract(img_l, self.cfg, P_dyn=p_dyn_for_saliency)
-            kpts_r, desc_r, _ = extract(img_r, self.cfg, P_dyn=None)
+            fut_l = feat_pool.submit(extract, img_l, self.cfg, p_dyn_for_saliency)
+            kpts_l, desc_l, _ = fut_l.result()
+            kpts_r, desc_r, _ = fut_r.result()
             t_feat = (time.perf_counter() - t0) * 1000.0
 
             # 2) Stereo Matching & Triangulation for current frame (FR-6, FR-7)
@@ -451,6 +511,7 @@ class StereoVOPipeline:
                             cfg=self.cfg,
                             semantic_labels=static_lbls,
                             return_details=True,
+                            refine_ba=False,
                         )
                         if init_det.get("success", False) and float(np.linalg.norm(init_det["pose_4x4"][:3, 3])) <= 6.0:
                             T_rel_init = init_det["pose_4x4"]
@@ -630,12 +691,17 @@ class StereoVOPipeline:
                     dG = np.linalg.inv(gt_history[-2]) @ gt_history[-1]
                     dP = np.linalg.inv(pred_history[-2]) @ pred_history[-1]
                     rpe_step_m = float(np.linalg.norm((np.linalg.inv(dG) @ dP)[:3, 3]))
-                if len(gt_history) >= 3:
+                if (
+                    live_ate_interval > 0
+                    and len(gt_history) >= 3
+                    and (((idx - self.start_frame) % live_ate_interval == 0) or (idx == self.end_frame - 1))
+                ):
                     gt_arr = np.asarray(gt_history, dtype=np.float64)
                     pred_arr = np.asarray(pred_history, dtype=np.float64)
                     align_mode = str(self.cfg.get("evaluation", {}).get("align", "se3"))
                     ate_res = compute_ate(gt_arr, pred_arr, align=align_mode)
-                    ate_rmse_so_far = float(ate_res["rmse"])
+                    last_ate_rmse = float(ate_res["rmse"])
+                ate_rmse_so_far = last_ate_rmse
 
             # Update reference state & 3-frame landmark ancestry for next frame (t+1)
             if len(pts3d_curr) >= 6:
@@ -701,6 +767,15 @@ class StereoVOPipeline:
                 semantic_skipped=sem_skipped,
                 protected_init_used=protected_init_used,
             )
+        finally:
+            stop_evt.set()
+            while not prefetch_q.empty():
+                try:
+                    prefetch_q.get_nowait()
+                except queue.Empty:
+                    break
+            prefetch_thread.join(timeout=1.0)
+            feat_pool.shutdown(wait=False)
 
     def run(self, output_dir: Optional[Path] = None) -> PipelineRunSummary:
         """Run the full pipeline over `[start_frame, end_frame)` and optionally save IR-3 artifacts.
@@ -716,7 +791,7 @@ class StereoVOPipeline:
         poses_gt_list: list[np.ndarray] = []
         per_frame_records: list[dict[str, Any]] = []
 
-        for res in self.step():
+        for res in self.step(live_ate_interval=25):
             poses_pred_list.append(res.pose_pred)
             if res.pose_gt is not None:
                 poses_gt_list.append(res.pose_gt)

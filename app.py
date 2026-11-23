@@ -278,6 +278,14 @@ def main() -> None:
                 disabled=not has_cache,
                 help="Tạo cache bằng: python -m semantic.segmentation --seq data/sequences/<seq> --offline",
             )
+        ui_refresh_every = st.slider(
+            "Cập nhật giao diện mỗi N frame",
+            min_value=1,
+            max_value=20,
+            value=3,
+            step=1,
+            help="Giảm tần suất vẽ overlay & gửi ảnh qua WebSocket giúp tăng tốc rõ rệt khi chạy live.",
+        )
         save_to_disk = st.checkbox("Lưu kết quả vào `experiments/`", value=True)
 
         run_clicked = st.button("🚀 Chạy Pipeline", type="primary", width="stretch")
@@ -374,7 +382,7 @@ def main() -> None:
             records: list[dict[str, Any]] = []
             last_overlay_rgb: np.ndarray | None = None
 
-            for step_i, frame_res in enumerate(pipeline.step()):
+            for step_i, frame_res in enumerate(pipeline.step(live_ate_interval=int(ui_refresh_every))):
                 poses_pred_list.append(frame_res.pose_pred)
                 if frame_res.pose_gt is not None:
                     poses_gt_list.append(frame_res.pose_gt)
@@ -411,60 +419,66 @@ def main() -> None:
                     }
                 )
 
-                frac = float(step_i + 1) / float(num_frames)
-                prog_bar.progress(
-                    frac,
-                    text=f"Đang xử lý Frame `{frame_res.frame_idx}` ({step_i + 1}/{num_frames}) ...",
+                should_refresh_ui = (
+                    step_i == 0
+                    or ((step_i + 1) % int(ui_refresh_every) == 0)
+                    or ((step_i + 1) == num_frames)
                 )
-
-                card_ate.metric(
-                    "ATE RMSE (m)",
-                    f"{frame_res.ate_rmse_so_far:.3f} m" if has_gt else "N/A (No GT)",
-                )
-                card_rpe.metric(
-                    "RPE Step Error (m)",
-                    f"{frame_res.rpe_step_m:.4f} m" if has_gt else "N/A",
-                )
-                card_inliers.metric(
-                    "Active Inliers",
-                    f"{frame_res.num_inliers} / {frame_res.num_temporal}",
-                )
-                card_hess.metric(
-                    "Hessian Cond",
-                    f"{frame_res.hessian_cond:.1e}",
-                )
-                card_fps.metric(
-                    "Tốc độ (FPS)",
-                    f"{frame_res.runtime_ms.get('fps', 0.0):.1f} FPS",
-                )
-
-                last_overlay_rgb = render_feature_overlay(
-                    image_left=frame_res.image_left,
-                    pts_2d_matched=frame_res.pts_2d_matched,
-                    kp_status=frame_res.kp_status,
-                    pts_2d_prev=frame_res.pts_2d_prev_matched,
-                    show_trails=show_trails,
-                    semantic_labels=frame_res.semantic_labels if show_semantic_mask else None,
-                    dynamic_mask=frame_res.dynamic_mask if show_semantic_mask else None,
-                    mask_alpha=mask_alpha,
-                )
-                cap = (
-                    f"Frame {frame_res.frame_idx} · Inliers: {frame_res.num_inliers} · "
-                    f"Reproj Err: {frame_res.mean_reproj_error:.2f} px"
-                )
-                if sem_mode_active:
-                    seg_tag = "SKIPPED" if frame_res.semantic_skipped else f"Mask: {frame_res.mask_ratio * 100:.1f}%"
-                    prot_tag = "✓" if frame_res.protected_init_used else "—"
-                    cap += (
-                        f" · {seg_tag} · DynDrop: {frame_res.num_dynamic_rejected} · "
-                        f"ParkedKept: {frame_res.num_parked_retained} · "
-                        f"t_seg: {frame_res.runtime_ms.get('t_seg', 0.0):.1f} ms · Protected: {prot_tag}"
+                if should_refresh_ui:
+                    frac = float(step_i + 1) / float(num_frames)
+                    prog_bar.progress(
+                        frac,
+                        text=f"Đang xử lý Frame `{frame_res.frame_idx}` ({step_i + 1}/{num_frames}) ...",
                     )
-                cam_placeholder.image(
-                    last_overlay_rgb,
-                    caption=cap,
-                    width="stretch",
-                )
+
+                    card_ate.metric(
+                        "ATE RMSE (m)",
+                        f"{frame_res.ate_rmse_so_far:.3f} m" if has_gt else "N/A (No GT)",
+                    )
+                    card_rpe.metric(
+                        "RPE Step Error (m)",
+                        f"{frame_res.rpe_step_m:.4f} m" if has_gt else "N/A",
+                    )
+                    card_inliers.metric(
+                        "Active Inliers",
+                        f"{frame_res.num_inliers} / {frame_res.num_temporal}",
+                    )
+                    card_hess.metric(
+                        "Hessian Cond",
+                        f"{frame_res.hessian_cond:.1e}",
+                    )
+                    card_fps.metric(
+                        "Tốc độ (FPS)",
+                        f"{frame_res.runtime_ms.get('fps', 0.0):.1f} FPS",
+                    )
+
+                    last_overlay_rgb = render_feature_overlay(
+                        image_left=frame_res.image_left,
+                        pts_2d_matched=frame_res.pts_2d_matched,
+                        kp_status=frame_res.kp_status,
+                        pts_2d_prev=frame_res.pts_2d_prev_matched,
+                        show_trails=show_trails,
+                        semantic_labels=frame_res.semantic_labels if show_semantic_mask else None,
+                        dynamic_mask=frame_res.dynamic_mask if show_semantic_mask else None,
+                        mask_alpha=mask_alpha,
+                    )
+                    cap = (
+                        f"Frame {frame_res.frame_idx} · Inliers: {frame_res.num_inliers} · "
+                        f"Reproj Err: {frame_res.mean_reproj_error:.2f} px"
+                    )
+                    if sem_mode_active:
+                        seg_tag = "SKIPPED" if frame_res.semantic_skipped else f"Mask: {frame_res.mask_ratio * 100:.1f}%"
+                        prot_tag = "✓" if frame_res.protected_init_used else "—"
+                        cap += (
+                            f" · {seg_tag} · DynDrop: {frame_res.num_dynamic_rejected} · "
+                            f"ParkedKept: {frame_res.num_parked_retained} · "
+                            f"t_seg: {frame_res.runtime_ms.get('t_seg', 0.0):.1f} ms · Protected: {prot_tag}"
+                        )
+                    cam_placeholder.image(
+                        last_overlay_rgb,
+                        caption=cap,
+                        width="stretch",
+                    )
 
                 if (step_i + 1) % 5 == 0 or (step_i + 1) == num_frames:
                     p_arr = np.asarray(poses_pred_list, dtype=np.float64)
