@@ -12,7 +12,7 @@ feature:
   nms_radius: 4
 
 saliency:
-  enabled: false
+  enabled: true                # Uniform geometric Grid-NMS (P_dyn=None) for fair comparison
   alpha: 0.7
   beta: 0.3
 
@@ -37,7 +37,7 @@ ransac:
 
 semantic:
   enabled: false
-  model: YOLOv8_Cityscapes.pt           # 'YOLOv8_Cityscapes.pt' | 'fast-scnn'
+  model: yolov8s-seg.pt        # COCO pretrained instance segmentation
   classes:
     - person
     - car

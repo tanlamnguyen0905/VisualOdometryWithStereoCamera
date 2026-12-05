@@ -48,8 +48,8 @@ def parse_args():
     parser.add_argument(
         "--model",
         type=str,
-        default="YOLOv8_Cityscapes.pt",
-        help="YOLOv8 segmentation model checkpoint (default: YOLOv8_Cityscapes.pt)",
+        default="yolov8s-seg.pt",
+        help="YOLOv8 segmentation model checkpoint (default: yolov8s-seg.pt)",
     )
     parser.add_argument(
         "--classes",

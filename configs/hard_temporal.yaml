@@ -13,7 +13,7 @@ feature:
   nms_radius: 4
 
 saliency:
-  enabled: false
+  enabled: true                # Synchronized Grid-NMS + semantic P_dyn for fair comparison
   alpha: 0.7
   beta: 0.3
 
@@ -38,7 +38,7 @@ ransac:
 
 semantic:
   enabled: true
-  model: YOLOv8_Cityscapes.pt
+  model: yolov8s-seg.pt
   classes:
     - person
     - car

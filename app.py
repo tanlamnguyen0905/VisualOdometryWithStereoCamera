@@ -75,7 +75,7 @@ def get_cached_sequence(seq_path_str: str) -> KittiStereoSequence:
     return KittiStereoSequence(Path(seq_path_str))
 
 
-@st.cache_resource(show_spinner="Đang nạp mô hình Semantic Segmentation (YOLOv8_Cityscapes.pt)...")
+@st.cache_resource(show_spinner="Đang nạp mô hình Semantic Segmentation (YOLOv8s-Seg)...")
 def get_cached_segmenter(model_name: str, offline_dir_str: str | None) -> Any:
     """Load and cache `SemanticSegmenter` so weights are only loaded once per session."""
     from semantic.segmentation import SemanticSegmenter
@@ -108,7 +108,7 @@ def main() -> None:
 
     st.title("🚗 Semantic-Aware Stereo Visual Odometry — Interactive Demo")
     st.caption(
-        "KITTI Odometry Benchmark · Phase 3.6 YOLOv8-Cityscapes Semantic Segmentation + Evaluation (`ATE`, `RPE`, `Hessian`) & Live Visualization"
+        "KITTI Odometry Benchmark · YOLOv8s-Seg Semantic Segmentation + Evaluation (`ATE`, `RPE`, `Hessian`) & Live Visualization"
     )
 
     # -------------------------------------------------------------------------
@@ -212,7 +212,7 @@ def main() -> None:
                 st.divider()
                 st.markdown("**Tham số Semantic & Temporal Filter (Phase 3–4)**")
                 sem_conf_thresh = st.slider(
-                    "Ngưỡng Confidence (YOLOv8-Cityscapes)",
+                    "Ngưỡng Confidence (YOLOv8s-Seg)",
                     min_value=0.1,
                     max_value=0.9,
                     value=float(base_cfg.get("semantic", {}).get("threshold", 0.35)),
@@ -265,11 +265,23 @@ def main() -> None:
         show_trails = st.checkbox("Hiển thị vệt Optical Flow", value=True)
         show_semantic_mask = False
         mask_alpha = 0.35
+        mask_overlay_mode = "instance"
         use_offline_cache = False
         if sem_mode_active:
-            show_semantic_mask = st.checkbox("Hiển thị lớp phủ Semantic Mask (Alpha-Blending)", value=True)
+            show_semantic_mask = st.checkbox("Hiển thị lớp phủ Semantic/Instance Mask", value=True)
             if show_semantic_mask:
-                mask_alpha = st.slider("Độ mờ Semantic Mask (α)", 0.05, 0.80, 0.35, 0.05)
+                overlay_mode_labels = {
+                    "Theo từng Instance (mỗi xe 1 màu)": "instance",
+                    "Theo trạng thái (Đỏ: Đang chạy | Vàng: Xe đỗ)": "motion",
+                    "Dynamic Mask gốc (Đỏ đồng nhất)": "dynamic",
+                }
+                selected_overlay_label = st.selectbox(
+                    "Chế độ tô màu Mask",
+                    list(overlay_mode_labels.keys()),
+                    index=0,
+                )
+                mask_overlay_mode = overlay_mode_labels[selected_overlay_label]
+                mask_alpha = st.slider("Độ mờ Mask (α)", 0.05, 0.80, 0.35, 0.05)
             cache_seq_dir = Path("data/masks") / selected_seq_name
             has_cache = cache_seq_dir.is_dir() and any(cache_seq_dir.glob("*.npz"))
             use_offline_cache = st.checkbox(
@@ -317,7 +329,7 @@ def main() -> None:
             st.markdown(
                 "**Chú giải:** "
                 "🟢 `Static Inlier` · 🟡 `Parked Car Retained` · 🔴 `Dynamic Rejected` · "
-                "⚪ `RANSAC Outlier` · 🟣 `Road / Static Cityscapes`"
+                "⚪ `RANSAC Outlier`"
             )
         with vis_right:
             st.subheader("🗺️ Bản Đồ Quỹ Đạo (Ground Truth vs. Estimated)")
@@ -360,7 +372,7 @@ def main() -> None:
                 cfg_run["depth_prior"]["enabled"] = bool(depth_prior_lambda > 0.0)
                 cfg_run.setdefault("saliency", {})["enabled"] = bool(saliency_toggle)
                 offline_dir_arg = Path("data/masks") / selected_seq_name if use_offline_cache else None
-                model_name = str(cfg_run["semantic"].get("model", "YOLOv8_Cityscapes.pt"))
+                model_name = str(cfg_run["semantic"].get("model", "yolov8s-seg.pt"))
                 cached_segmenter = get_cached_segmenter(
                     model_name,
                     str(offline_dir_arg) if offline_dir_arg is not None else None,
@@ -461,6 +473,10 @@ def main() -> None:
                         semantic_labels=frame_res.semantic_labels if show_semantic_mask else None,
                         dynamic_mask=frame_res.dynamic_mask if show_semantic_mask else None,
                         mask_alpha=mask_alpha,
+                        instance_ids=frame_res.instance_ids if show_semantic_mask else None,
+                        moving_mask=frame_res.moving_mask if show_semantic_mask else None,
+                        parked_mask=frame_res.parked_mask if show_semantic_mask else None,
+                        overlay_mode=mask_overlay_mode,
                     )
                     cap = (
                         f"Frame {frame_res.frame_idx} · Inliers: {frame_res.num_inliers} · "

@@ -6,7 +6,7 @@ method: M2b_soft_weight
 seed: 42
 
 feature:
-  type: superpoint             # SuperPoint primary (falls back to ORB if weights unavailable)
+  type: orb                    # Synchronized ORB (fastThreshold=15) across all 5 methods
   nfeatures: 2000
   scaleFactor: 1.2
   nlevels: 8
@@ -38,7 +38,7 @@ ransac:
 
 semantic:
   enabled: true
-  model: YOLOv8_Cityscapes.pt
+  model: yolov8s-seg.pt
   classes:
     - person
     - car

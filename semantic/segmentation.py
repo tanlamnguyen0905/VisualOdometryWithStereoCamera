@@ -169,7 +169,7 @@ class SemanticSegmenter:
         model: Any = None,
     ) -> None:
         sem = _semantic_cfg(cfg)
-        self.model_name = str(sem.get("model", "YOLOv8_Cityscapes.pt"))
+        self.model_name = str(sem.get("model", "yolov8s-seg.pt"))
         self.classes = [str(c).lower().strip() for c in sem.get("classes", DEFAULT_DYNAMIC_CLASSES)]
         self.threshold = float(sem.get("threshold", 0.5))
         self.iou = float(sem.get("iou", 0.5))
@@ -214,8 +214,7 @@ class SemanticSegmenter:
             if not Path(weights).exists():
                 for candidate in (
                     Path(f"{weights}.pt"),
-                    Path("YOLOv8_Cityscapes.pt"),
-                    Path("yolov8_cityscapes.pt"),
+                    Path("yolov8s-seg.pt"),
                 ):
                     if candidate.exists():
                         weights = str(candidate)

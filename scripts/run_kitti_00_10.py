@@ -1,0 +1,305 @@
+"""Resumable 100%-fair KITTI Odometry (00-10) benchmark runner for all 5 methods.
+
+Enforces identical non-semantic pipeline settings across M1 / M2-mask / M2 / M2b / M3:
+  - Feature extractor : ORB (fastThreshold=15, nfeatures=2000, scaleFactor=1.2, nlevels=8, nms_radius=4)
+  - Spatial sampling  : Grid-Stratified NMS (saliency.enabled=True; M1 uses P_dyn=None purely geometric)
+  - Matcher / Triang. : BFMatcher (ratio=0.75, max_epipolar_diff=2.0), depth in [0.5, 80.0] m
+  - Pose / Evaluation : PnP RANSAC (iters=1000, reproj_thresh=2.0, conf=0.999), ATE SE(3), fixed seed
+
+Precomputes any missing offline semantic masks (YOLOv8_Cityscapes.pt) into `data/masks/<seq>`,
+runs all 5 methods on each requested sequence, and incrementally updates `result.csv`.
+
+Usage:
+    python scripts/run_kitti_00_10.py
+    python scripts/run_kitti_00_10.py --seqs 09 10 --frames 0:500
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import csv
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Optional
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+os.environ.setdefault("YOLO_CONFIG_DIR", str(ROOT / ".pytest_cache" / "ultralytics"))
+
+from main import load_config
+from semantic.segmentation import SemanticSegmenter
+from stereo_vo.dataset import KittiStereoSequence
+from stereo_vo.pipeline import StereoVOPipeline
+
+# Default run order: shortest sequences first so result.csv populates quickly
+SEQUENCES_RUN_ORDER = ["04", "03", "01", "06", "07", "10", "09", "05", "08", "00", "02"]
+SEQUENCES_SORT_ORDER = ["00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10"]
+
+METHODS = [
+    ("m1_baseline", "configs/baseline.yaml", False),
+    ("m2_mask_only", "configs/mask_only.yaml", True),
+    ("m2_hard_temporal", "configs/hard_temporal.yaml", True),
+    ("m2b_soft_weight", "configs/soft_weight.yaml", True),
+    ("m3_motion_comp", "configs/motion_comp.yaml", True),
+]
+
+DEFAULT_OUT_ROOT = ROOT / "experiments" / "kitti_00_10_fair"
+DEFAULT_RESULT_CSV = ROOT / "result.csv"
+
+CSV_FIELDS = [
+    "sequence",
+    "method",
+    "num_frames",
+    "ate_rmse_m",
+    "ate_mean_m",
+    "ate_max_m",
+    "rpe_t_err_pct",
+    "rpe_r_err_deg_100m",
+    "rpe_trans_rmse_m",
+    "rpe_rot_rmse_deg",
+    "scale_drift",
+    "hessian_cond",
+    "mean_inliers",
+    "mask_ratio",
+    "moving_ratio",
+    "parked_kept",
+    "skip_ratio",
+    "failure_rate_pct",
+    "mean_total_ms",
+    "mean_fps",
+]
+
+
+def enforce_fair_config(raw_cfg: dict, seed: int = 42) -> dict:
+    """Return a deep-copied config with identical non-semantic pipeline settings locked in.
+
+    All 5 methods share the exact same ORB detector, Grid-Stratified NMS (M1 has
+    `semantic.enabled=False` so `P_dyn=None` is purely geometric), matcher, triangulation,
+    RANSAC, and SE(3) evaluation parameters. Only the semantic / dynamic handling differs.
+    """
+    cfg = copy.deepcopy(raw_cfg)
+    cfg["seed"] = int(seed)
+
+    cfg.setdefault("feature", {}).update(
+        {
+            "type": "orb",
+            "nfeatures": 2000,
+            "scaleFactor": 1.2,
+            "nlevels": 8,
+            "nms_radius": 4,
+        }
+    )
+    cfg.setdefault("saliency", {}).update(
+        {
+            "enabled": True,
+            "alpha": 0.7,
+            "beta": 0.3,
+        }
+    )
+    cfg.setdefault("matcher", {}).update(
+        {
+            "type": "bf",
+            "ratio": 0.75,
+            "max_epipolar_diff": 2.0,
+        }
+    )
+    cfg.setdefault("triangulation", {}).update(
+        {
+            "min_disparity": 1.0,
+            "min_depth": 0.5,
+            "max_depth": 80.0,
+        }
+    )
+    cfg.setdefault("ransac", {}).update(
+        {
+            "iters": 1000,
+            "reproj_thresh": 2.0,
+            "confidence": 0.999,
+        }
+    )
+    cfg.setdefault("evaluation", {})["align"] = "se3"
+    return cfg
+
+
+def parse_frame_slice(spec: Optional[str], total: int) -> tuple[int, int]:
+    """Parse optional `start:end` slice string clamped to `[0, total]`."""
+    if not spec:
+        return 0, total
+    if ":" in spec:
+        a, b = spec.split(":", 1)
+        start = max(0, int(a)) if a else 0
+        end = min(total, int(b)) if b else total
+    else:
+        start, end = 0, min(total, int(spec))
+    if end <= start:
+        raise ValueError(f"Invalid --frames {spec!r} for sequence length {total}")
+    return start, end
+
+
+def ensure_masks(seq_id: str, sequence: KittiStereoSequence, sem_cfg: dict, start: int, end: int) -> Path:
+    """Precompute any missing offline semantic masks for `[start, end)` into a model-specific cache."""
+    model_tag = Path(str(sem_cfg.get("semantic", {}).get("model", "yolov8s-seg.pt"))).stem
+    cache_dir = ROOT / "data" / f"masks_{model_tag}" / seq_id
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    missing = [i for i in range(start, end) if not (cache_dir / f"{i:06d}.npz").exists()]
+    if not missing:
+        print(f"[MASKS] Seq {seq_id}: all {end - start} masks already cached.", flush=True)
+        return cache_dir
+
+    print(
+        f"[MASKS] Seq {seq_id}: precomputing {len(missing)}/{end - start} missing masks -> {cache_dir}",
+        flush=True,
+    )
+    seg = SemanticSegmenter(sem_cfg, offline_dir=cache_dir)
+    img0, _ = sequence.load_image_pair(missing[0])
+    seg._ensure_model()
+    seg.warmup(*img0.shape[:2])
+    t0 = time.perf_counter()
+    for k, idx in enumerate(missing, 1):
+        img_l, _ = sequence.load_image_pair(idx)
+        res = seg.segment(img_l, frame_idx=None)
+        seg.save_cached(idx, res)
+        if k % 250 == 0 or k == len(missing):
+            elapsed = time.perf_counter() - t0
+            rate = k / max(elapsed, 1e-3)
+            print(
+                f"  [MASKS {seq_id}] {k}/{len(missing)} ({rate:.1f} fr/s, elapsed {elapsed:.0f}s)",
+                flush=True,
+            )
+    return cache_dir
+
+
+def write_result_csv(out_root: Path, result_csv: Path, seq_order: list[str]) -> int:
+    """Scan `out_root/*/metrics.json` and write sorted `result_csv`."""
+    rows: list[dict] = []
+    for seq_id in seq_order:
+        for tag, _, _ in METHODS:
+            mp = out_root / f"seq{seq_id}_{tag}" / "metrics.json"
+            if not mp.exists():
+                continue
+            d = json.loads(mp.read_text(encoding="utf-8"))
+            ate = d.get("ate", {})
+            rpe = d.get("rpe", {})
+            dg = d.get("diagnostics", {})
+            rt = d.get("runtime", {})
+            rows.append(
+                {
+                    "sequence": seq_id,
+                    "method": d.get("method", tag),
+                    "num_frames": d.get("num_frames", 0),
+                    "ate_rmse_m": round(float(ate.get("rmse", 0.0)), 4),
+                    "ate_mean_m": round(float(ate.get("mean", 0.0)), 4),
+                    "ate_max_m": round(float(ate.get("max", 0.0)), 4),
+                    "rpe_t_err_pct": round(float(rpe.get("t_err", 0.0)), 3),
+                    "rpe_r_err_deg_100m": round(float(rpe.get("r_err", 0.0)), 3),
+                    "rpe_trans_rmse_m": round(float(rpe.get("trans_rmse", 0.0)), 4),
+                    "rpe_rot_rmse_deg": round(float(rpe.get("rot_rmse", 0.0)), 4),
+                    "scale_drift": round(float(dg.get("scale_drift", 0.0)), 5),
+                    "hessian_cond": round(float(dg.get("hessian_cond", 0.0)), 1),
+                    "mean_inliers": round(float(dg.get("mean_inliers", 0.0)), 2),
+                    "mask_ratio": round(float(dg.get("mask_ratio", 0.0)), 5),
+                    "moving_ratio": round(float(dg.get("moving_ratio", 0.0)), 5),
+                    "parked_kept": round(float(dg.get("parked_kept", 0.0)), 5),
+                    "skip_ratio": round(float(dg.get("skip_ratio", 0.0)), 4),
+                    "failure_rate_pct": round(float(dg.get("failure_rate", 0.0)) * 100.0, 2),
+                    "mean_total_ms": round(float(rt.get("mean_ms", rt.get("mean_total_ms", 0.0))), 2),
+                    "mean_fps": round(float(rt.get("fps", rt.get("mean_fps", 0.0))), 2),
+                }
+            )
+    with result_csv.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+    return len(rows)
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Fair 5-way KITTI 00-10 Stereo VO benchmark runner.")
+    p.add_argument("--seqs", nargs="+", default=SEQUENCES_RUN_ORDER, help="Sequence IDs to run (default: 00-10 shortest-first)")
+    p.add_argument("--frames", type=str, default=None, help="Optional frame slice e.g. 0:500 (default: full sequence)")
+    p.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed locked across all 5 methods")
+    p.add_argument("--out-root", type=Path, default=DEFAULT_OUT_ROOT, help="Output root directory")
+    p.add_argument("--csv", type=Path, default=DEFAULT_RESULT_CSV, help="Consolidated result CSV path")
+    p.add_argument("--overwrite", action="store_true", help="Re-run even if metrics.json already exists")
+    return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    out_root: Path = args.out_root
+    result_csv: Path = args.csv
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    sem_cfg = enforce_fair_config(load_config(ROOT / "configs/hard_temporal.yaml"), seed=args.seed)
+    cfgs = {
+        tag: enforce_fair_config(load_config(ROOT / cfg_rel), seed=args.seed)
+        for tag, cfg_rel, _ in METHODS
+    }
+
+    sort_order = [s for s in SEQUENCES_SORT_ORDER if s in set(args.seqs)] + [
+        s for s in args.seqs if s not in SEQUENCES_SORT_ORDER
+    ]
+    total_runs = len(args.seqs) * len(METHODS)
+
+    print("=== Fair Synchronized KITTI Benchmark (ORB + Grid-NMS) ===", flush=True)
+    print(f"Sequences : {', '.join(args.seqs)} | Frames: {args.frames or 'full'} | Seed: {args.seed}", flush=True)
+    print(f"Shared    : feature=orb(2000, fast=15), saliency=Grid-NMS(a=0.7, b=0.3), matcher=bf(0.75), align=se3", flush=True)
+    print(f"Output    : {out_root}  ->  {result_csv}", flush=True)
+
+    n_init = write_result_csv(out_root, result_csv, sort_order)
+    print(f"[INIT] Existing fair runs in {result_csv.name}: {n_init}/{total_runs}", flush=True)
+
+    for seq_id in args.seqs:
+        seq_dir = ROOT / "data" / "sequences" / seq_id
+        sequence = KittiStereoSequence(seq_dir)
+        start_f, end_f = parse_frame_slice(args.frames, len(sequence))
+        n_target = end_f - start_f
+
+        pending_methods = []
+        for tag, cfg_rel, uses_sem in METHODS:
+            out_dir = out_root / f"seq{seq_id}_{tag}"
+            mp = out_dir / "metrics.json"
+            if not args.overwrite and mp.exists():
+                m = json.loads(mp.read_text(encoding="utf-8"))
+                if int(m.get("num_frames", 0)) == n_target and int(m.get("start_frame", 0)) == start_f:
+                    continue
+            pending_methods.append((tag, cfg_rel, uses_sem))
+
+        if not pending_methods:
+            print(f"[DONE] Seq {seq_id} ({n_target} frames): all 5 fair methods already complete.", flush=True)
+            continue
+
+        mask_dir = ensure_masks(seq_id, sequence, sem_cfg, start_f, end_f)
+
+        for tag, _, uses_sem in pending_methods:
+            out_dir = out_root / f"seq{seq_id}_{tag}"
+            t0 = time.perf_counter()
+            print(f"[RUN] Seq {seq_id} [{start_f}:{end_f}) | {tag} ...", flush=True)
+            pipe = StereoVOPipeline(
+                sequence=sequence,
+                cfg=cfgs[tag],
+                start_frame=start_f,
+                end_frame=end_f,
+                offline_masks_dir=mask_dir if uses_sem else None,
+            )
+            summary = pipe.run(output_dir=out_dir)
+            m = summary.metrics
+            dt = time.perf_counter() - t0
+            n_done = write_result_csv(out_root, result_csv, sort_order)
+            print(
+                f"  -> [{n_done}/{total_runs}] ATE={m['ate']['rmse']:.4f}m | t_err={m['rpe']['t_err']:.3f}% | "
+                f"r_err={m['rpe']['r_err']:.3f} | H={m['diagnostics']['hessian_cond']:.0f} | "
+                f"inl={m['diagnostics']['mean_inliers']:.1f} | FPS={m['runtime']['fps']:.1f} ({dt:.0f}s)",
+                flush=True,
+            )
+
+    n_final = write_result_csv(out_root, result_csv, sort_order)
+    print(f"[ALL DONE] {n_final}/{total_runs} fair runs written to {result_csv}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

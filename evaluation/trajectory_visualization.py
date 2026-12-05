@@ -61,6 +61,24 @@ CITYSCAPES_PALETTE_RGB: dict[int, tuple[int, int, int]] = {
 }
 
 DYNAMIC_OVERLAY_COLOR_RGB: tuple[int, int, int] = (231, 76, 60)  # Vivid red for dynamic mask M(x,y)
+MOVING_OVERLAY_COLOR_RGB: tuple[int, int, int] = (231, 76, 60)   # Red for moving dynamic objects
+PARKED_OVERLAY_COLOR_RGB: tuple[int, int, int] = (241, 196, 15)  # Amber/yellow for parked static cars
+
+# Distinct vivid RGB palette for per-instance visualization (`instance_ids > 0`)
+INSTANCE_PALETTE_RGB: tuple[tuple[int, int, int], ...] = (
+    (231, 76, 60),    # Red
+    (52, 152, 219),   # Blue
+    (46, 204, 113),   # Green
+    (241, 196, 15),   # Yellow
+    (155, 89, 182),   # Purple
+    (230, 126, 34),   # Orange
+    (26, 188, 156),   # Teal
+    (255, 105, 180),  # Pink
+    (0, 206, 209),    # Cyan
+    (163, 203, 56),   # Lime
+    (253, 121, 168),  # Rose
+    (108, 92, 231),   # Indigo
+)
 
 
 def blend_semantic_overlay(
@@ -68,32 +86,70 @@ def blend_semantic_overlay(
     semantic_labels: Optional[np.ndarray] = None,
     dynamic_mask: Optional[np.ndarray] = None,
     alpha: float = 0.35,
+    instance_ids: Optional[np.ndarray] = None,
+    moving_mask: Optional[np.ndarray] = None,
+    parked_mask: Optional[np.ndarray] = None,
+    overlay_mode: str = "dynamic",
 ) -> np.ndarray:
-    """Alpha-blend Cityscapes semantic classes and dynamic mask `M(x, y)` onto an RGB image (Phase 3.6).
+    """Alpha-blend Cityscapes semantic classes, instances, or motion masks onto an RGB image.
 
     Args:
         image_rgb: `(H, W, 3)` uint8 RGB image.
         semantic_labels: Optional `(H, W)` uint8 Cityscapes trainId map (`255` = unlabeled).
         dynamic_mask: Optional `(H, W)` bool/uint8 dynamic mask `M(x, y)`.
         alpha: Blend opacity in `[0.0, 1.0]` (`default = 0.35`).
+        instance_ids: Optional `(H, W)` int32 instance ID map (`0` = background, `1..N` = objects).
+        moving_mask: Optional `(H, W)` bool mask of moving dynamic objects (`M_moving`).
+        parked_mask: Optional `(H, W)` bool mask of static parked objects (`M_parked`).
+        overlay_mode: Coloring mode:
+            - `"dynamic"` (default): uniform vivid red over `dynamic_mask`.
+            - `"instance"`: distinct color per `instance_id > 0` with per-instance contours.
+            - `"motion"`: red for `moving_mask`, yellow/amber for `parked_mask`.
 
     Returns:
         `(H, W, 3)` uint8 RGB image with semantic alpha-blending applied.
     """
     a = float(np.clip(alpha, 0.0, 1.0))
-    if a <= 0.0 or (semantic_labels is None and dynamic_mask is None):
+    if a <= 0.0 or (
+        semantic_labels is None
+        and dynamic_mask is None
+        and instance_ids is None
+        and moving_mask is None
+        and parked_mask is None
+    ):
         return image_rgb
 
     out = image_rgb.astype(np.float32)
     h, w = out.shape[:2]
+    mode = str(overlay_mode or "dynamic").lower().strip()
 
+    # Check whether per-instance or motion-state overlays have valid data to render
+    inst_arr = np.asarray(instance_ids) if instance_ids is not None else None
+    use_instance = (
+        mode == "instance"
+        and inst_arr is not None
+        and inst_arr.shape == (h, w)
+        and bool(np.any(inst_arr > 0))
+    )
+    use_motion = (
+        mode == "motion"
+        and (
+            (moving_mask is not None and np.asarray(moving_mask).shape == (h, w))
+            or (parked_mask is not None and np.asarray(parked_mask).shape == (h, w))
+        )
+    )
+
+    # Background semantic tint (exclude dynamic regions when instance/motion mode will paint them)
     if semantic_labels is not None:
         lbl = np.asarray(semantic_labels)
         if lbl.shape == (h, w):
+            dyn_exclude = np.asarray(dynamic_mask, dtype=bool) if (dynamic_mask is not None and (use_instance or use_motion)) else None
             color_layer = np.zeros((h, w, 3), dtype=np.float32)
             painted = np.zeros((h, w), dtype=bool)
             for cid, color in CITYSCAPES_PALETTE_RGB.items():
                 sel = lbl == cid
+                if dyn_exclude is not None:
+                    sel = sel & (~dyn_exclude)
                 if np.any(sel):
                     color_layer[sel] = color
                     painted |= sel
@@ -101,6 +157,55 @@ def blend_semantic_overlay(
                 # Subtle tint for background/static classes so keypoints stay crisp
                 bg_alpha = a * 0.65
                 out[painted] = (1.0 - bg_alpha) * out[painted] + bg_alpha * color_layer[painted]
+
+    if use_instance and inst_arr is not None:
+        dyn_gate = np.asarray(dynamic_mask, dtype=bool) if (dynamic_mask is not None and np.asarray(dynamic_mask).shape == (h, w)) else None
+        active_inst = np.where(dyn_gate, inst_arr, 0) if dyn_gate is not None else inst_arr
+        unique_ids = [int(uid) for uid in np.unique(active_inst) if uid > 0]
+        for uid in unique_ids:
+            sel = active_inst == uid
+            color = np.asarray(INSTANCE_PALETTE_RGB[(uid - 1) % len(INSTANCE_PALETTE_RGB)], dtype=np.float32)
+            out[sel] = (1.0 - a) * out[sel] + a * color
+
+        result = np.clip(out, 0, 255).astype(np.uint8)
+        if cv2 is not None:
+            for uid in unique_ids:
+                mask_u8 = (active_inst == uid).astype(np.uint8) * 255
+                contours, _ = cv2.findContours(mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if contours:
+                    c_rgb = INSTANCE_PALETTE_RGB[(uid - 1) % len(INSTANCE_PALETTE_RGB)]
+                    cv2.drawContours(result, contours, -1, c_rgb, 1, lineType=cv2.LINE_AA)
+        return result
+
+    if use_motion:
+        parked_b = (
+            np.asarray(parked_mask, dtype=bool)
+            if (parked_mask is not None and np.asarray(parked_mask).shape == (h, w))
+            else np.zeros((h, w), dtype=bool)
+        )
+        moving_b = (
+            np.asarray(moving_mask, dtype=bool)
+            if (moving_mask is not None and np.asarray(moving_mask).shape == (h, w))
+            else np.zeros((h, w), dtype=bool)
+        )
+        if np.any(parked_b):
+            p_col = np.asarray(PARKED_OVERLAY_COLOR_RGB, dtype=np.float32)
+            out[parked_b] = (1.0 - a) * out[parked_b] + a * p_col
+        if np.any(moving_b):
+            m_col = np.asarray(MOVING_OVERLAY_COLOR_RGB, dtype=np.float32)
+            out[moving_b] = (1.0 - a) * out[moving_b] + a * m_col
+
+        result = np.clip(out, 0, 255).astype(np.uint8)
+        if cv2 is not None:
+            if np.any(parked_b):
+                contours, _ = cv2.findContours(parked_b.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if contours:
+                    cv2.drawContours(result, contours, -1, PARKED_OVERLAY_COLOR_RGB, 1, lineType=cv2.LINE_AA)
+            if np.any(moving_b):
+                contours, _ = cv2.findContours(moving_b.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if contours:
+                    cv2.drawContours(result, contours, -1, (255, 60, 60), 1, lineType=cv2.LINE_AA)
+        return result
 
     if dynamic_mask is not None:
         dyn = np.asarray(dynamic_mask, dtype=bool)
@@ -166,13 +271,19 @@ def render_feature_overlay(
     semantic_labels: Optional[np.ndarray] = None,
     dynamic_mask: Optional[np.ndarray] = None,
     mask_alpha: float = 0.35,
+    instance_ids: Optional[np.ndarray] = None,
+    moving_mask: Optional[np.ndarray] = None,
+    parked_mask: Optional[np.ndarray] = None,
+    overlay_mode: str = "dynamic",
 ) -> np.ndarray:
-    """Render an RGB image with optional semantic mask alpha-blending, keypoints, and flow trails.
+    """Render an RGB image with optional semantic/instance/motion overlay, keypoints, and flow trails.
 
     Color legend:
         - Green: Static inlier (`KP_STATIC_INLIER`)
+        - Yellow: Parked car retained (`KP_PARKED_CAR_RETAINED`)
+        - Red: Dynamic rejected (`KP_DYNAMIC_REJECTED`)
+        - Purple: ICP motion-compensated (`KP_MOTION_COMPENSATED`)
         - Gray: Geometric RANSAC outlier (`KP_GEOMETRIC_OUTLIER`)
-        - Red tint + contour: Dynamic mask `M(x, y)` (Phase 3.6)
 
     Args:
         image_left: Input grayscale `(H, W)` or BGR/RGB `(H, W, 3)` uint8 image.
@@ -183,6 +294,10 @@ def render_feature_overlay(
         semantic_labels: Optional `(H, W)` uint8 Cityscapes trainId label map.
         dynamic_mask: Optional `(H, W)` bool/uint8 dynamic mask `M(x, y)`.
         mask_alpha: Alpha-blending opacity for semantic overlay (`default = 0.35`).
+        instance_ids: Optional `(H, W)` int32 instance ID map (`0` = background, `1..N` = objects).
+        moving_mask: Optional `(H, W)` bool mask of moving dynamic objects.
+        parked_mask: Optional `(H, W)` bool mask of static parked objects.
+        overlay_mode: Mask coloring mode (`"dynamic"` | `"instance"` | `"motion"`).
 
     Returns:
         `(H, W, 3)` uint8 RGB image suitable for Streamlit `st.image()` or saving.
@@ -195,13 +310,23 @@ def render_feature_overlay(
     else:
         raise ValueError(f"Unsupported image shape {arr.shape}")
 
-    # Phase 3.6: Alpha-blend semantic classes & dynamic mask underneath keypoints
-    if semantic_labels is not None or dynamic_mask is not None:
+    # Phase 3.6: Alpha-blend semantic classes, instances, or motion masks underneath keypoints
+    if (
+        semantic_labels is not None
+        or dynamic_mask is not None
+        or instance_ids is not None
+        or moving_mask is not None
+        or parked_mask is not None
+    ):
         rgb = blend_semantic_overlay(
             rgb,
             semantic_labels=semantic_labels,
             dynamic_mask=dynamic_mask,
             alpha=mask_alpha,
+            instance_ids=instance_ids,
+            moving_mask=moving_mask,
+            parked_mask=parked_mask,
+            overlay_mode=overlay_mode,
         )
 
     h, w = rgb.shape[:2]

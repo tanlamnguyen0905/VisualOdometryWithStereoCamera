@@ -229,7 +229,10 @@ class FrameResult:
     runtime_ms: dict[str, float] = field(default_factory=dict)
     # Phase 3.6 & Phase 4 semantic outputs (None / 0 / False when semantic.enabled is False)
     semantic_labels: Optional[np.ndarray] = None
+    instance_ids: Optional[np.ndarray] = None
     dynamic_mask: Optional[np.ndarray] = None
+    moving_mask: Optional[np.ndarray] = None
+    parked_mask: Optional[np.ndarray] = None
     p_dyn: Optional[np.ndarray] = None
     mask_ratio: float = 0.0
     moving_ratio: float = 0.0
@@ -544,6 +547,16 @@ class StereoVOPipeline:
                 if pose_gt_rel is not None:
                     gt_history.append(pose_gt_rel.copy())
 
+                M_moving_init: Optional[np.ndarray] = None
+                M_parked_init: Optional[np.ndarray] = None
+                if dyn_mask_curr is not None and not sem_skipped:
+                    if sem_mode in ("hard_temporal", "soft_weight", "motion_comp"):
+                        M_moving_init = np.zeros_like(dyn_mask_curr, dtype=bool)
+                        M_parked_init = np.asarray(dyn_mask_curr, dtype=bool)
+                    else:
+                        M_moving_init = np.asarray(dyn_mask_curr, dtype=bool)
+                        M_parked_init = np.zeros_like(dyn_mask_curr, dtype=bool)
+
                 t_total = (time.perf_counter() - t_frame_start) * 1000.0
                 fps = 1000.0 / max(t_total, 1e-3)
                 yield FrameResult(
@@ -577,7 +590,10 @@ class StereoVOPipeline:
                         "fps": fps,
                     },
                     semantic_labels=sem_labels_map,
+                    instance_ids=inst_ids_curr,
                     dynamic_mask=dyn_mask_curr,
+                    moving_mask=M_moving_init,
+                    parked_mask=M_parked_init,
                     p_dyn=p_dyn_curr,
                     mask_ratio=m_ratio,
                     moving_ratio=0.0,
@@ -638,6 +654,8 @@ class StereoVOPipeline:
             comp_pts3d: Optional[np.ndarray] = None
             comp_pts2d: Optional[np.ndarray] = None
             comp_weights: Optional[np.ndarray] = None
+            M_moving_curr: Optional[np.ndarray] = None
+            M_parked_curr: Optional[np.ndarray] = None
 
             if (
                 use_semantic_stage
@@ -653,6 +671,8 @@ class StereoVOPipeline:
                     keep_mask = compute_keep_mask_fn(
                         m_pts2d_curr, dyn_mask_curr, None, self.cfg, apply_dilation=False
                     )
+                    M_moving_curr = np.asarray(dyn_mask_curr, dtype=bool)
+                    M_parked_curr = np.zeros_like(M_moving_curr, dtype=bool)
                     moving_ratio = m_ratio
                     parked_kept = 0.0
                 elif (
@@ -710,6 +730,8 @@ class StereoVOPipeline:
                         instance_ids=inst_ids_curr,
                         dilation=0,
                     )
+                    M_moving_curr = M_moving
+                    M_parked_curr = M_parked
                     moving_ratio = float(compute_mask_ratio_fn(M_moving))
                     parked_kept = float(compute_mask_ratio_fn(M_parked))
 
@@ -919,7 +941,10 @@ class StereoVOPipeline:
                     "fps": fps,
                 },
                 semantic_labels=sem_labels_map,
+                instance_ids=inst_ids_curr,
                 dynamic_mask=dyn_mask_curr,
+                moving_mask=M_moving_curr,
+                parked_mask=M_parked_curr,
                 p_dyn=p_dyn_curr,
                 mask_ratio=m_ratio,
                 moving_ratio=moving_ratio,

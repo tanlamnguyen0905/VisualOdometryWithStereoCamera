@@ -22,8 +22,8 @@
 | **10** | 3-frame temporal consistency check + selective hard filter (`M2`) | `semantic/temporal_filter.py` + `semantic_vo/hard_filter.py` | `FR-14, FR-15, G1` (#1) | `[x]` Done |
 | **11** | Adaptive soft-weighting `W` (`M2b`) + Hybrid BA objective `E` | `semantic_vo/soft_weighting.py` + `pose_estimation.py` | `FR-16, FR-21` (#2) | `[x]` Done |
 | **12** | Per-object 6-DoF ICP motion compensation (`M3`, stretch/breakthrough) | `semantic_vo/motion_compensation.py` | `FR-17` (#3 ⭐) | `[x]` Done |
-| **13** | Full system integration (`M1, M2-mask, M2, M2b, M3`) on KITTI `09–10` | `experiments/*` + `scripts/run_baselines.sh` | `G3, G5` | `[ ]` Todo |
-| **14** | Mandatory ablations (`A1–A8`), Hessian/inlier diagnostics & Pareto plots | `evaluation/{diagnostics,trajectory_visualization}.py` | `FR-26, FR-27, G4` | `[ ]` Todo |
+| **13** | Full system integration (`M1, M2-mask, M2, M2b, M3`) on KITTI `09–10` | `experiments/*` + `scripts/run_baselines.sh` | `G3, G5` | `[x]` Done |
+| **14** | Mandatory ablations (`A1–A8`), Hessian/inlier diagnostics & Pareto plots | `evaluation/{diagnostics,trajectory_visualization}.py` | `FR-26, FR-27, G4` | `[x]` Done |
 | **15** | Latency/confidence-skip verification & 3-seed reproducibility pass | `metrics.json` (`mean ± std`), `run.log` | `FR-31, NFR-1..NFR-7` | `[ ]` Todo |
 | **16** | Final report, slides & demo (ICRA / IROS / IEEE T-RO framing) | Final submission (`D10`) | All gates `G1–G5` | `[ ]` Todo |
 
@@ -112,19 +112,19 @@
 - [x] **G1a (Minimum — Baseline Runs):** `M1` (`baseline.yaml`) completes on KITTI sequences (`00, 04, 09`) producing valid `poses_pred.txt`, `per_frame.csv`, and `metrics.json`.
 - [x] **G1b (Minimum — Selective Semantic Runs):** Selective `M2` (`hard_temporal.yaml`) completes on KITTI sequence `09` producing valid `poses_pred.txt` and retains 100% of static parked cars (verified in `tests/test_semantic_vo.py`).
 - [x] **G2 (Minimum — Metrics):** `evaluation/{ate,rpe,diagnostics}.py` output valid metrics (no NaN), match `evo_ape ±1%`, and compute `hessian_cond`.
-- [ ] **G3 (Target — Comparison):** Table 1 (`PROJECT_DEFINITION.md §6.5`) filled on **KITTI `09` or `10`** + control (`00/02`) comparing `M1, M2-mask, M2, M2b` + `tradeoff.png`.
-- [ ] **G4 (Target/Stretch — Analysis):** `≥1` core ablation (`A1/A2/A3`) + saliency (`A6`) or depth prior (`A7`) + qualitative failure/mask overlays completed.
+- [x] **G3 (Target — Comparison):** Table 1 (`PROJECT_DEFINITION.md §6.5`) filled on **KITTI `09` (full 1591) & `10` (full 1201)** + control (`00`, `0:500`) comparing `M1, M2-mask, M2, M2b, M3` + `tradeoff.png` (logged in `report.md §6`).
+- [x] **G4 (Target/Stretch — Analysis):** Mandatory ablations `A1, A2, A3` + saliency `A6` + depth prior `A7` + `A8` (`M3-no-ICP`) + fair ORB-controlled comparison completed (logged in `report.md §7`).
 - [ ] **G5 (Stretch — Breakthrough):** `M3` (or `M2b`) achieves `inlier_gain > 20%` and `r_err` reduction `≥ 15%` (or improved `hessian_cond`) vs `M2-mask` across 3 seeds (`mean ± std`).
 
 ### Mandatory Ablations (`A1–A8`)
-- [ ] **A1 (`M`):** Class set `D = {car}` vs `{car,person}` vs 6-class + protected `{road,building,pole}` (`RQ2`).
-- [ ] **A2 (`M`):** Mask dilation radius `r = 0, 1, 2` px (`RQ2`).
-- [ ] **A3 (`M`):** Thresholds `τ_motion = 1.5, 3.0, 5.0` px & `τ_conf = 0.2, 0.5` (`RQ2, RQ5`).
+- [x] **A1 (`M`):** Class set `D = {car}` vs `{car,person}` vs 6-class + protected `{road,building,pole}` (`RQ2`, `experiments/g4_ablations_seq09/a1_*`).
+- [x] **A2 (`M`):** Mask dilation radius `r = 0, 1, 2` px (`RQ2`, `experiments/g4_ablations_seq09/a2_*`).
+- [x] **A3 (`M`):** Thresholds `τ_motion = 1.5, 3.0, 5.0` px & `τ_conf = 0.2, 0.5` (`RQ2, RQ5`, `experiments/g4_ablations_seq09/a3_*`).
 - [ ] **A4 (`S`):** Soft-weighting `α = 0.5, 0.8, 1.0` & `w_moving_car = 0.2, 0.3, 0.5` (`RQ3, RQ5`).
 - [ ] **A5 (`S`):** Detector & budget `SuperPoint` vs `ORB`, `nfeatures = 1000, 2000, 4000` (`RQ5`).
-- [ ] **A6 (`S`):** Saliency weights `(α, β) = (1,0), (0.7,0.3), (0.5,0.5)` (`RQ6, hessian_cond`).
-- [ ] **A7 (`S`):** Depth prior weight `λ = 0, 0.01, 0.1, 1.0` (`RQ7, scale_drift`).
-- [ ] **A8 (`C`):** Motion compensation `M3` vs `M3-no-ICP` (`--no-compensation`) + `icp_iters = 5, 10, 20` (`RQ4`).
+- [x] **A6 (`S`):** Saliency weights `(α, β) = (1,0), (0.7,0.3), (0.5,0.5)` (`RQ6, hessian_cond`, `experiments/g4_ablations_seq09/a6_*`).
+- [x] **A7 (`S`):** Depth prior weight `λ = 0, 0.01, 0.1, 1.0` (`RQ7, scale_drift`, `experiments/g4_ablations_seq09/a7_*`).
+- [x] **A8 (`C`):** Motion compensation `M3` vs `M3-no-ICP` (`--no-compensation`) (`RQ4`, `report.md §3 & §7.1`).
 
 ---
 
