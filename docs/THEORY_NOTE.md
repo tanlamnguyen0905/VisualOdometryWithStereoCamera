@@ -1,12 +1,11 @@
 # Theory Note — Visual Odometry, Stereo Geometry, and the Limits of Robust Loss
 
-> **Week 2** deliverable (see [`TASK.md §1`](./TASK.md) — Week 2: *VO & stereo geometry + robust loss limits*).
-> **Companion docs:** [`PROJECT_DEFINITION.md`](./PROJECT_DEFINITION.md) (master specification, architecture, requirements & evaluation plan) · [`TASK.md`](./TASK.md) (roadmap & implementation checklist).
+> **Companion doc:** [`PROJECT_DEFINITION.md`](./PROJECT_DEFINITION.md) (system architecture, module map, config/CLI contracts, and KITTI 00–10 benchmark results).
 > **Reading order:** §1 pinhole & stereo → §2 epipolar & PnP → §3 RANSAC → §4 BA → §5 robust loss → §6 why dynamic objects break robust loss → §7 references.
 >
-> The take-away the project is built around (from `PROJECT_DEFINITION.md §1`):
+> **Core motivation:**
 >
-> > Classical VO assumes random, sparse outliers. Urban dynamic objects produce **clustered, systematic** outliers — an entire car moves coherently. Robust losses (Huber / Tukey / Cauchy) and RANSAC treat them like noise and are *pulled off-centre*. That single observation motivates the entire v0.2.0 pipeline (temporal check, soft-weighting, motion compensation, saliency, depth prior).
+> > Classical VO assumes random, sparse outliers. Urban dynamic objects produce **clustered, systematic** outliers — an entire vehicle moves coherently. Robust losses (Huber / Tukey / Cauchy) and RANSAC treat them like noise and are *pulled off-centre*. That single observation motivates the semantic-aware stereo VO pipeline (temporal consistency check, soft-weighting, motion compensation, saliency sampling, and object-size depth prior).
 
 ---
 
@@ -137,7 +136,7 @@ cv2.solvePnPRansac(objectPoints, imagePoints, K, distCoeffs,
 
 The output `(rvec, tvec)` is the initial guess handed to the full BA refinement (§4).
 
-> **ponytail:** We could swap to Ceres / GTSAM for the LM step, but scipy.optimize.least_squares with `method='trf'` and `loss='huber'` is the path of least resistance and matches the FR/NFR stack (`requirements.txt`). Switch to Ceres only if joint `(T_obj, T_cam)` estimation (motion compensation, `PROJECT_DEFINITION.md §4.3-3`, `FR-17`) becomes the runtime bottleneck.
+> **Implementation note:** The pipeline uses `scipy.optimize.least_squares` with `method='trf'`, `loss='huber'`, and an analytic Jacobian (`stereo_vo/pose_estimation.py`), avoiding heavy C++ solver dependencies while keeping per-frame BA fast.
 
 ---
 
@@ -287,9 +286,9 @@ Rotation is more robust than translation *only* because rotation constraints liv
 
 ### 6.2 Three properties classical robust losses do not have
 
-* **Class prior.** `cv2.solvePnPRansac` does not know what a car is. We need a probability map `P(class | pixel, t)` from a segmentation network (YOLOv8-Seg / Fast-SCNN, `PROJECT_DEFINITION.md §5.1`, `FR-10`).
-* **Temporal motion state.** Even with a perfect class prior, a parked car is *static*. Geometry decides: 3-frame reprojection residual `‖e(t-2..t)‖` (skipping `t-1 → t` to avoid velocity coupling) — see `PROJECT_DEFINITION.md §4.3-1` (`FR-14`).
-* **Per-object 6-DoF motion model.** When an instance is classified *moving*, we can fit `T_obj ∈ SE(3)` from the cluster and **warp it to pseudo-static**, turning 30–40% "waste" points into useful constraints (`PROJECT_DEFINITION.md §4.3-3`, `FR-17`). This is the only way to *add* information, not just subtract it.
+* **Class prior.** `cv2.solvePnPRansac` does not know what a car is. We use a per-pixel class and confidence map `P(class | pixel, t)` from real-time instance segmentation (**YOLOv8s-Seg**, `semantic/segmentation.py`).
+* **Temporal motion state.** Even with a perfect class prior, a parked car is *static*. Geometry decides via the 3-frame reprojection residual `‖e(t-2..t)‖` (`semantic/temporal_filter.py`).
+* **Per-object 6-DoF motion model.** When a rigid vehicle instance is classified *moving*, we fit `T_obj ∈ SE(3)` via ICP and **warp it to pseudo-static** (`semantic_vo/motion_compensation.py`), turning dynamic features into useful BA constraints instead of discarding them.
 
 ### 6.3 The five v0.2.0 levers, in theory
 
@@ -336,15 +335,10 @@ with `ρ` from §5 (Huber/soft_l1) and `w_sem` from class LUT (or `σ(c)` from c
 
 **Tooling**
 
-* `cv2.solvePnPRansac` — see `requirements.txt` and `stereo_vo/pose_estimation.py` (scaffold).
-* `scipy.optimize.least_squares(method='trf', loss='huber', f_scale=1.0)` — robust BA solve (project default; see this doc §5.2).
-* KITTI Odometry — sequences 00–10 with ground truth; focus 09–10 (high dynamic, `PROJECT_DEFINITION.md §3.3 & §6.2`).
+* `cv2.solvePnPRansac` — initial pose estimation in `stereo_vo/pose_estimation.py`.
+* `scipy.optimize.least_squares(method='trf', loss='huber', f_scale=1.0)` — analytic-Jacobian Hybrid BA refinement in `stereo_vo/pose_estimation.py`.
+* KITTI Odometry — sequences `00–10` with ground truth (see [`PROJECT_DEFINITION.md §5`](./PROJECT_DEFINITION.md)).
 
 **Internal**
 
-* [`docs/PROJECT_DEFINITION.md`](./PROJECT_DEFINITION.md) — master specification, architecture (§4), requirements `FR-1..FR-31` (§5), and evaluation plan (§6).
-* [`docs/TASK.md`](./TASK.md) — 16-week timeline, implementation checklist, and quick commands.
-
----
-
-*End of Week 2 theory note. Next: Week 3 — literature matrix (DS-SLAM, DynaSLAM, SaD-SLAM, ORB-SLAM3, VINS-Fusion) and the baseline selection rationale.*
+* [`docs/PROJECT_DEFINITION.md`](./PROJECT_DEFINITION.md) — system architecture, module map, config/CLI contracts, and KITTI `00–10` benchmark results.
