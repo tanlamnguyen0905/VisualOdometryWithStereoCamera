@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+import ctypes
 import json
 import os
 import sys
@@ -217,9 +218,47 @@ def write_result_csv(out_root: Path, result_csv: Path, seq_order: list[str]) -> 
     return len(rows)
 
 
+def _prevent_windows_throttle() -> None:
+    """Prevent Windows Modern Standby sleep and EcoQoS CPU downclocking during long benchmarks."""
+    if sys.platform != "win32":
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32
+        # ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED
+        kernel32.SetThreadExecutionState(0x80000000 | 0x00000001 | 0x00000040)
+        # Raise process priority to ABOVE_NORMAL_PRIORITY_CLASS (0x00008000) to avoid background EcoQoS
+        h_proc = kernel32.GetCurrentProcess()
+        kernel32.SetPriorityClass(h_proc, 0x00008000)
+
+        # Explicitly disable ProcessPowerThrottling (EcoQoS) on Windows 11
+        class _PowerThrottlingState(ctypes.Structure):
+            _fields_ = [
+                ("Version", ctypes.c_ulong),
+                ("ControlMask", ctypes.c_ulong),
+                ("StateMask", ctypes.c_ulong),
+            ]
+
+        state = _PowerThrottlingState(Version=1, ControlMask=1, StateMask=0)
+        # ProcessPowerThrottling = 4
+        kernel32.SetProcessInformation(h_proc, 4, ctypes.byref(state), ctypes.sizeof(state))
+    except Exception:
+        pass
+
+
+def _restore_windows_sleep() -> None:
+    """Restore default Windows power management state on exit."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
+    except Exception:
+        pass
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Fair 5-way KITTI 00-10 Stereo VO benchmark runner.")
     p.add_argument("--seqs", nargs="+", default=SEQUENCES_RUN_ORDER, help="Sequence IDs to run (default: 00-10 shortest-first)")
+    p.add_argument("--methods", nargs="+", default=None, help="Optional subset of method tags to run (e.g. m1_baseline m2_mask_only)")
     p.add_argument("--frames", type=str, default=None, help="Optional frame slice e.g. 0:500 (default: full sequence)")
     p.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed locked across all 5 methods")
     p.add_argument("--out-root", type=Path, default=DEFAULT_OUT_ROOT, help="Output root directory")
@@ -234,24 +273,38 @@ def main() -> None:
     result_csv: Path = args.csv
     out_root.mkdir(parents=True, exist_ok=True)
 
-    sem_cfg = enforce_fair_config(load_config(ROOT / "configs/hard_temporal.yaml"), seed=args.seed)
+    _prevent_windows_throttle()
+    try:
+        _run_benchmark(args, out_root, result_csv)
+    finally:
+        _restore_windows_sleep()
+
+
+def _run_benchmark(args: argparse.Namespace, out_root: Path, result_csv: Path) -> None:
     cfgs = {
         tag: enforce_fair_config(load_config(ROOT / cfg_rel), seed=args.seed)
         for tag, cfg_rel, _ in METHODS
     }
+    selected_methods = METHODS
+    if args.methods:
+        allowed = set(args.methods)
+        selected_methods = [m for m in METHODS if m[0] in allowed]
+        if not selected_methods:
+            raise ValueError(f"No matching methods for --methods {args.methods}")
 
-    sort_order = [s for s in SEQUENCES_SORT_ORDER if s in set(args.seqs)] + [
+    sort_order = SEQUENCES_SORT_ORDER + [
         s for s in args.seqs if s not in SEQUENCES_SORT_ORDER
     ]
-    total_runs = len(args.seqs) * len(METHODS)
+    total_runs = len(args.seqs) * len(selected_methods)
 
     print("=== Fair Synchronized KITTI Benchmark (ORB + Grid-NMS) ===", flush=True)
     print(f"Sequences : {', '.join(args.seqs)} | Frames: {args.frames or 'full'} | Seed: {args.seed}", flush=True)
+    print(f"Methods   : {', '.join(m[0] for m in selected_methods)}", flush=True)
     print(f"Shared    : feature=orb(2000, fast=15), saliency=Grid-NMS(a=0.7, b=0.3), matcher=bf(0.75), align=se3", flush=True)
     print(f"Output    : {out_root}  ->  {result_csv}", flush=True)
 
     n_init = write_result_csv(out_root, result_csv, sort_order)
-    print(f"[INIT] Existing fair runs in {result_csv.name}: {n_init}/{total_runs}", flush=True)
+    print(f"[INIT] Existing fair runs in {result_csv.name}: {n_init}", flush=True)
 
     for seq_id in args.seqs:
         seq_dir = ROOT / "data" / "sequences" / seq_id
@@ -260,7 +313,7 @@ def main() -> None:
         n_target = end_f - start_f
 
         pending_methods = []
-        for tag, cfg_rel, uses_sem in METHODS:
+        for tag, cfg_rel, uses_sem in selected_methods:
             out_dir = out_root / f"seq{seq_id}_{tag}"
             mp = out_dir / "metrics.json"
             if not args.overwrite and mp.exists():
@@ -270,35 +323,42 @@ def main() -> None:
             pending_methods.append((tag, cfg_rel, uses_sem))
 
         if not pending_methods:
-            print(f"[DONE] Seq {seq_id} ({n_target} frames): all 5 fair methods already complete.", flush=True)
+            print(f"[DONE] Seq {seq_id} ({n_target} frames): selected methods already complete.", flush=True)
             continue
 
-        mask_dir = ensure_masks(seq_id, sequence, sem_cfg, start_f, end_f)
+        mask_dirs: dict[str, Path] = {}
+        for tag, _, uses_sem in pending_methods:
+            if uses_sem:
+                model_key = str(cfgs[tag].get("semantic", {}).get("model", "yolov8s-seg.pt"))
+                if model_key not in mask_dirs:
+                    mask_dirs[model_key] = ensure_masks(seq_id, sequence, cfgs[tag], start_f, end_f)
 
         for tag, _, uses_sem in pending_methods:
             out_dir = out_root / f"seq{seq_id}_{tag}"
             t0 = time.perf_counter()
             print(f"[RUN] Seq {seq_id} [{start_f}:{end_f}) | {tag} ...", flush=True)
+            model_key = str(cfgs[tag].get("semantic", {}).get("model", "yolov8s-seg.pt"))
             pipe = StereoVOPipeline(
                 sequence=sequence,
                 cfg=cfgs[tag],
                 start_frame=start_f,
                 end_frame=end_f,
-                offline_masks_dir=mask_dir if uses_sem else None,
+                offline_masks_dir=mask_dirs[model_key] if uses_sem else None,
             )
             summary = pipe.run(output_dir=out_dir)
             m = summary.metrics
             dt = time.perf_counter() - t0
             n_done = write_result_csv(out_root, result_csv, sort_order)
             print(
-                f"  -> [{n_done}/{total_runs}] ATE={m['ate']['rmse']:.4f}m | t_err={m['rpe']['t_err']:.3f}% | "
+                f"  -> [{n_done}] ATE={m['ate']['rmse']:.4f}m | t_err={m['rpe']['t_err']:.3f}% | "
                 f"r_err={m['rpe']['r_err']:.3f} | H={m['diagnostics']['hessian_cond']:.0f} | "
-                f"inl={m['diagnostics']['mean_inliers']:.1f} | FPS={m['runtime']['fps']:.1f} ({dt:.0f}s)",
+                f"inl={m['diagnostics']['mean_inliers']:.1f} | FPS={m['runtime']['fps']:.1f} "
+                f"(med={1000.0/max(m['runtime']['median_ms'],1e-3):.1f}) ({dt:.0f}s)",
                 flush=True,
             )
 
     n_final = write_result_csv(out_root, result_csv, sort_order)
-    print(f"[ALL DONE] {n_final}/{total_runs} fair runs written to {result_csv}", flush=True)
+    print(f"[ALL DONE] {n_final} fair runs written to {result_csv}", flush=True)
 
 
 if __name__ == "__main__":
