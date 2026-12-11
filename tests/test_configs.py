@@ -1,4 +1,4 @@
-"""Unit tests for YAML configurations and schema validation (FR-28, FR-29)."""
+"""Unit tests for YAML method configurations and schema validation."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ CORE_CONFIGS = [
 
 @pytest.mark.parametrize("cfg_rel_path", CORE_CONFIGS)
 def test_core_configs_exist_and_validate(cfg_rel_path: str) -> None:
-    """Verify all 5 core YAML configs exist, parse cleanly, and pass FR-29 schema validation."""
+    """Verify all 5 core YAML configs exist, parse cleanly, and pass schema validation."""
     path = Path(cfg_rel_path)
     assert path.exists(), f"Missing core config: {path}"
     cfg = load_config(path)
@@ -29,7 +29,7 @@ def test_core_configs_exist_and_validate(cfg_rel_path: str) -> None:
 
 
 def test_config_method_progression() -> None:
-    """Verify M1 -> M2-mask -> M2 -> M2b -> M3 flags match PROJECT_DEFINITION.md §6.1."""
+    """Verify M1 -> M2-mask -> M2 -> M2b -> M3 flags match docs/PROJECT_DEFINITION.md §4."""
     m1 = load_config(Path("configs/baseline.yaml"))
     m2_mask = load_config(Path("configs/mask_only.yaml"))
     m2 = load_config(Path("configs/hard_temporal.yaml"))
@@ -68,4 +68,41 @@ def test_validate_config_schema_catches_missing_keys() -> None:
     errs = validate_config_schema(bad_cfg)
     assert any("feature.type" in e for e in errs)
     assert any("Missing or non-dict section 'semantic'" in e for e in errs)
+
+
+def test_validate_optional_relative_motion_keys() -> None:
+    """Verify optional relative-motion keys validate cleanly when valid and report errors when invalid."""
+    cfg = load_config(Path("configs/hard_temporal.yaml"))
+    cfg["semantic"]["relative_motion"] = True
+    cfg["semantic"]["tau_delta"] = 2.0
+    cfg["semantic"]["e_base_cap"] = 2.0
+    cfg["semantic"]["min_static_anchors"] = 10
+    assert validate_config_schema(cfg) == []
+
+    cfg["semantic"]["relative_motion"] = "yes"
+    cfg["semantic"]["tau_delta"] = -0.5
+    cfg["semantic"]["min_static_anchors"] = 0
+    errs = validate_config_schema(cfg)
+    assert any("semantic.relative_motion" in e for e in errs)
+    assert any("semantic.tau_delta" in e for e in errs)
+    assert any("semantic.min_static_anchors" in e for e in errs)
+
+
+def test_unified_package1_package2_flags_locked_in_core_configs() -> None:
+    """Verify M2, M2b, and M3 YAML configs ship with Unified Chi^2_2 Package 1+2 enabled by default."""
+    for rel_p in ("configs/hard_temporal.yaml", "configs/soft_weight.yaml", "configs/motion_comp.yaml"):
+        cfg = load_config(Path(rel_p))
+        sem = cfg["semantic"]
+        assert sem["relative_motion"] is True
+        assert sem["relative_mode"] == "chi2"
+        assert sem["chi2_thresh"] == pytest.approx(5.991)
+        assert sem["depth_cov_enabled"] is True
+        assert sem["vote_erosion"] == 3
+        assert sem["moving_dilation"] == 4
+        assert sem["coherence_enabled"] is True
+        assert sem["log_odds_enabled"] is True
+
+    m3 = load_config(Path("configs/motion_comp.yaml"))
+    assert m3["motion_comp"]["decouple_icp_gate"] is True
+    assert m3["motion_comp"]["prefer_core_icp"] is True
 
