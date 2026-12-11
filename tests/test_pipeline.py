@@ -1,10 +1,10 @@
-"""Unit & integration tests for Phase 2.5 End-to-End Baseline Pipeline & Visualization.
+"""Unit and integration tests for the end-to-end StereoVOPipeline and overlays.
 
 Verifies:
-- 2.5.1: `StereoVOPipeline.step()` generator streaming and `StereoVOPipeline.run()` batch export
-  (`poses_pred.txt`, `metrics.json`, `per_frame.csv`, `config.yaml`).
-- 2.5.2: `render_feature_overlay` and `align_poses_for_plot` in `evaluation/trajectory_visualization.py`.
-- 2.5.4: Real 5-frame smoke run on `data/sequences/09` (if present in workspace).
+- `StereoVOPipeline.step()` frame streaming and `StereoVOPipeline.run()` artifact export
+  (`poses_pred.txt`, `metrics.json`, `per_frame.csv`, `config.yaml`, `run.log`).
+- `render_feature_overlay` and `align_poses_for_plot` in `evaluation/trajectory_visualization.py`.
+- Semantic segmenter integration and real 5-frame smoke run on `data/sequences/09` (if present).
 """
 
 from __future__ import annotations
@@ -80,7 +80,7 @@ class _DummySequence:
 
 
 def test_pipeline_step_and_run_artifacts(tmp_path: Path) -> None:
-    """2.5.1 & FR-31/IR-3: Verify StereoVOPipeline.run() exports artifacts and reproducibility metadata."""
+    """Verify StereoVOPipeline.run() exports trajectory artifacts and reproducibility metadata."""
     import json
 
     seq = _DummySequence(num_frames=4)
@@ -99,14 +99,14 @@ def test_pipeline_step_and_run_artifacts(tmp_path: Path) -> None:
 
     saved_metrics = json.loads((tmp_path / "metrics.json").read_text(encoding="utf-8"))
     for key in ("git_commit", "config_sha256", "seed", "aligned_with_scale", "hardware", "package_versions", "timestamp_utc"):
-        assert key in saved_metrics, f"Missing FR-31/IR-3 key {key!r} in metrics.json"
+        assert key in saved_metrics, f"Missing reproducibility key {key!r} in metrics.json"
     for rt_key in ("mean_ms", "median_ms", "p95_ms", "std_ms", "fps", "breakdown"):
         assert rt_key in saved_metrics["runtime"], f"Missing runtime key {rt_key!r}"
     assert "Git Commit:" in (tmp_path / "run.log").read_text(encoding="utf-8")
 
 
 def test_render_feature_overlay_and_align() -> None:
-    """2.5.2: Verify render_feature_overlay produces valid RGB uint8 image and align_poses_for_plot works."""
+    """Verify render_feature_overlay produces a valid RGB uint8 image and align_poses_for_plot aligns trajectories."""
     gray = np.full((100, 150), 128, dtype=np.uint8)
     pts_curr = np.array([[30.0, 40.0], [60.0, 50.0]], dtype=np.float64)
     pts_prev = pts_curr - 2.0
@@ -135,7 +135,7 @@ def test_render_feature_overlay_and_align() -> None:
     reason="KITTI sequence 09 not present in data/sequences/09",
 )
 def test_real_kitti_09_short_slice(tmp_path: Path) -> None:
-    """2.5.4: Smoke test M1 baseline on 5 frames of real KITTI sequence 09."""
+    """Smoke test M1 baseline on 5 frames of real KITTI sequence 09."""
     seq = KittiStereoSequence(Path("data/sequences/09"))
     cfg = load_config(Path("configs/baseline.yaml"))
     pipeline = StereoVOPipeline(sequence=seq, cfg=cfg, start_frame=0, end_frame=5)
@@ -147,7 +147,7 @@ def test_real_kitti_09_short_slice(tmp_path: Path) -> None:
 
 
 def test_pipeline_with_semantic_segmenter(tmp_path: Path) -> None:
-    """3.6: Verify StereoVOPipeline integrates SemanticSegmenter, dynamic masks, and telemetry."""
+    """Verify StereoVOPipeline integrates SemanticSegmenter, dynamic masks, and per-frame telemetry."""
     from semantic.segmentation import CITYSCAPES_NAME_TO_ID, SegmentationResult
 
     class _FakeSegmenter:
@@ -197,7 +197,7 @@ def test_pipeline_with_semantic_segmenter(tmp_path: Path) -> None:
 
 
 def test_render_feature_overlay_with_semantic_blending() -> None:
-    """3.6: Verify render_feature_overlay alpha-blends Cityscapes labels and dynamic mask M(x,y)."""
+    """Verify render_feature_overlay alpha-blends Cityscapes labels and dynamic mask M(x,y)."""
     gray = np.full((100, 150), 120, dtype=np.uint8)
     labels = np.full((100, 150), 255, dtype=np.uint8)
     labels[50:100, :] = 0  # road

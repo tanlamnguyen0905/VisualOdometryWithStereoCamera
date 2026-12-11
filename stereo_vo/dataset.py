@@ -1,13 +1,12 @@
 """KITTI Odometry stereo dataset, calibration, and ground-truth pose loader.
 
 Implements:
-    - FR-1: Rectified stereo sequence loading ordered by times.txt
-    - FR-2: Calibration parsing (P0..P3 -> K, f, cx, cy, baseline B)
-    - FR-3: Ground-truth pose parsing (N x 12 floats -> N x 4 x 4 SE(3))
-    - FR-22: Saving predicted SE(3) poses in KITTI 12-float format
-    - DR-1..DR-7: Support for data/sequences/<seq> and single-sequence layouts
+    - Rectified stereo sequence loading ordered by times.txt
+    - Calibration parsing (P0..P3 -> K, f, cx, cy, baseline B)
+    - Ground-truth pose parsing (N x 12 floats -> N x 4 x 4 SE(3))
+    - Saving predicted SE(3) poses in KITTI 12-float format
+    - Support for data/sequences/<seq> and single-sequence layouts
 
-Spec reference: docs/PROJECT_DEFINITION.md §3.3 & §5.1
 """
 
 from __future__ import annotations
@@ -26,7 +25,7 @@ except ImportError:  # pragma: no cover - fallback when opencv not yet installed
 
 @dataclass(frozen=True)
 class StereoCalibration:
-    """Rectified stereo camera calibration parameters (FR-2, DR-3).
+    """Rectified stereo camera calibration parameters.
 
     Attributes:
         P0: 3x4 projection matrix for left grayscale camera (cam0).
@@ -54,7 +53,7 @@ class StereoCalibration:
 
 
 def parse_kitti_calib(calib_path: Path | str) -> StereoCalibration:
-    """Parse KITTI calibration file (P0..P3 3x4 matrices) and derive stereo intrinsics (FR-2).
+    """Parse KITTI calibration file (P0..P3 3x4 matrices) and derive stereo intrinsics.
 
     Args:
         calib_path: Path to KITTI `calib.txt`.
@@ -103,7 +102,7 @@ def parse_kitti_calib(calib_path: Path | str) -> StereoCalibration:
     if fx <= 0.0 or fy <= 0.0:
         raise ValueError(f"Invalid focal length fx={fx}, fy={fy} in {path}")
 
-    # DR-3: B = (P0[0,3] - P1[0,3]) / f
+    # Stereo baseline from rectified projection matrices: B = (P0[0,3] - P1[0,3]) / f
     baseline = float((P0[0, 3] - P1[0, 3]) / fx)
     if baseline <= 0.0:
         raise ValueError(f"Invalid non-positive stereo baseline B={baseline:.6f}m in {path}")
@@ -123,7 +122,7 @@ def parse_kitti_calib(calib_path: Path | str) -> StereoCalibration:
 
 
 def load_kitti_timestamps(times_path: Path | str) -> np.ndarray:
-    """Load frame timestamps (in seconds) from KITTI `times.txt` (FR-1).
+    """Load frame timestamps (in seconds) from KITTI `times.txt`.
 
     Args:
         times_path: Path to `times.txt`.
@@ -150,7 +149,7 @@ def load_kitti_timestamps(times_path: Path | str) -> np.ndarray:
 
 
 def load_kitti_poses(poses_path: Path | str, zero_origin: bool = False) -> np.ndarray:
-    """Parse KITTI ground-truth or predicted poses (`N` lines of 12 floats) into `SE(3)` `4x4` matrices (FR-3).
+    """Parse KITTI ground-truth or predicted poses (`N` lines of 12 floats) into `SE(3)` `4x4` matrices.
 
     Args:
         poses_path: Path to `<seq>.txt` or `poses.txt`.
@@ -193,7 +192,7 @@ def load_kitti_poses(poses_path: Path | str, zero_origin: bool = False) -> np.nd
 
 
 def save_kitti_poses(poses: Sequence[np.ndarray] | np.ndarray, out_path: Path | str) -> None:
-    """Write `SE(3)` `4x4` (or `3x4`) poses to disk in KITTI 12-float format (FR-22, IR-3).
+    """Write `SE(3)` `4x4` (or `3x4`) poses to disk in KITTI 12-float format.
 
     Args:
         poses: Array or sequence of `(4, 4)` or `(3, 4)` pose matrices.
@@ -250,7 +249,7 @@ class StereoFramePair:
 
 
 class KittiStereoSequence:
-    """KITTI Odometry rectified stereo sequence loader (FR-1..FR-3, DR-1..DR-7).
+    """KITTI Odometry rectified stereo sequence loader.
 
     Supports:
         1. Explicit sequence directory: `data/sequences/09` (with GT at `data/sequences/09.txt` or `09/poses.txt`)
@@ -322,7 +321,7 @@ class KittiStereoSequence:
         self.left_paths: list[Path] = sorted(self.image_0_dir.glob("*.png"))
         self.right_paths: list[Path] = sorted(self.image_1_dir.glob("*.png"))
 
-        # Fail-fast count assertions (PROJECT_DEFINITION.md §7)
+        # Fail-fast count assertions 
         n_left = len(self.left_paths)
         n_right = len(self.right_paths)
         n_times = len(self.timestamps)

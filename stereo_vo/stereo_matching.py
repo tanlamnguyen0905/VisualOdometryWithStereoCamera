@@ -1,6 +1,5 @@
 """Rectified left-right stereo matching with epipolar, disparity, and dynamic mask constraints.
 
-Implements FR-6 (docs/PROJECT_DEFINITION.md §4.1 & §5.1).
 """
 
 from __future__ import annotations
@@ -24,7 +23,7 @@ def match_stereo(
     P_dyn_l: Optional[np.ndarray] = None,
     p_dyn_thresh: float = 0.85,
 ) -> dict[str, np.ndarray]:
-    """Match left and right stereo keypoints under rectified epipolar and disparity gates (FR-6).
+    """Match left and right stereo keypoints under rectified epipolar and disparity gate.
 
     Enforces:
         1. Lowe's descriptor ratio test (`matcher.ratio`, default `0.75`).

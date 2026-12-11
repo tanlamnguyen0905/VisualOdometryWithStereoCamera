@@ -1,4 +1,4 @@
-"""Unit tests for the semantic module (FR-10..FR-13, IR-4 `build_mask`)."""
+"""Unit tests for instance segmentation, offline caching, skip guards, and dynamic mask construction."""
 
 from __future__ import annotations
 
@@ -117,7 +117,7 @@ def test_segment_cityscapes_native_model():
     assert C[30, 60] == pytest.approx(0.85)
 
 
-# ---------------------------------------------------------------- segmentation (FR-10)
+# ---------------------------------------------------------------- segmentation
 def test_segment_maps_coco_to_cityscapes_and_shapes():
     model = FakeYOLO([(2, 0.9, _square(10, 10, 30, 30)), (0, 0.8, _square(60, 20, 70, 50))])
     seg = SemanticSegmenter(_cfg(), model=model, device="cpu")
@@ -157,7 +157,7 @@ def test_unknown_class_raises():
         SemanticSegmenter(_cfg(classes=["road"]), model=FakeYOLO([]), device="cpu")
 
 
-# ---------------------------------------------------------------- skip guard (FR-13)
+# ---------------------------------------------------------------- skip guard
 def test_low_confidence_frame_is_skipped_and_mask_zeroed():
     model = FakeYOLO([(2, 0.55, _square(10, 10, 30, 30))])
     seg = SemanticSegmenter(_cfg(tau_conf=0.7), model=model, device="cpu")
@@ -182,7 +182,7 @@ def test_frame_without_dynamic_objects_is_not_skipped():
     assert (res.labels == IGNORE_LABEL).all()
 
 
-# ---------------------------------------------------------------- offline cache (FR-12)
+# ---------------------------------------------------------------- offline cache
 def test_offline_cache_roundtrip_bypasses_inference(tmp_path: Path):
     model = FakeYOLO([(7, 0.88, _square(5, 5, 25, 45))])
     writer = SemanticSegmenter(_cfg(), model=model, device="cpu", offline_dir=tmp_path / "09")
@@ -204,7 +204,7 @@ def test_cache_shape_mismatch_raises(tmp_path: Path):
         seg.segment(np.zeros((H + 1, W), dtype=np.uint8), frame_idx=0)
 
 
-# ---------------------------------------------------------------- dynamic mask (FR-11, IR-4)
+# ---------------------------------------------------------------- dynamic mask
 def _label_map() -> tuple[np.ndarray, np.ndarray]:
     labels = np.full((H, W), IGNORE_LABEL, dtype=np.uint8)
     conf = np.zeros((H, W), dtype=np.float32)

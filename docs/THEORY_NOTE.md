@@ -52,9 +52,9 @@ Depth is recovered by similar triangles as
                   d
 ```
 
-This is the equation the project uses for every static 3D landmark produced by `stereo_vo/triangulation.py` (see `PROJECT_DEFINITION.md §4.1 & §4.2`). Two consequences worth memorising:
+This is the equation the project uses for every static 3D landmark produced by `stereo_vo/triangulation.py` (see `PROJECT_DEFINITION.md §2.1 & §2.3`). Two consequences worth memorising:
 
-* **`Z ∝ 1/d`** — a 1-pixel disparity error at `d=2 px` is ≈ 100× worse than at `d=200 px`. Far-field features are noisier in depth (this is why a depth prior in `PROJECT_DEFINITION.md §4.3-5`, `FR-18` helps long-range stability).
+* **`Z ∝ 1/d`** — a 1-pixel disparity error at `d=2 px` is ≈ 100× worse than at `d=200 px`. Far-field features are noisier in depth (this is why the object-size depth prior in `PROJECT_DEFINITION.md §1`, `semantic_vo/depth_prior.py` helps long-range stability).
 * **sub-pixel refinement matters** — KITTI uses a 5×5 SGBM cost and a sub-pixel parabolic fit; the per-pixel `σ_Z ≈ Z²/(f·B) · σ_d` sets the **information** the feature contributes to BA.
 
 ### 1.3 Linear triangulation (homogeneous DLT)
@@ -91,7 +91,7 @@ The **fundamental matrix** lifts that to raw pixel coordinates:
 F   =   K'⁻ᵀ · E · K⁻¹           (E = K'ᵀ F K)
 ```
 
-and gives the same constraint `x'ᵀ F x = 0` in pixels. `F` is the right object for uncalibrated pairs; we use `E` because KITTI ships with `K` (`P` matrices) and we work on normalised coordinates before PnP (see `PROJECT_DEFINITION.md §1.1 & §3.3`).
+and gives the same constraint `x'ᵀ F x = 0` in pixels. `F` is the right object for uncalibrated pairs; we use `E` because KITTI ships with `K` (`P` matrices) and we work on normalised coordinates before PnP (see `PROJECT_DEFINITION.md §3.1`).
 
 **SVD decomposition (canonical recipe — Hartley & Zisserman §9.6.2).** From `E = U Σ Vᵀ` and `W = [[0,−1,0],[1,0,0],[0,0,1]]`, one of the four possible `(R, t)` pairs is
 
@@ -104,7 +104,7 @@ That gives four candidates `(±t, ±R)`. **Cheirality check** (positive depth in
 
 ### 2.2 Five-point and seven-point solvers
 
-* **5-point (calibrated, monocular)** — exactly five correspondences determine `E` up to scale. Solved via the demélan–pitié polynomial (Hartley & Zisserman §11.6, Nistér 2004). Returns up to 10 real solutions; cheirality picks the right one. We do **not** use 5-point directly because we have stereo — but the *same idea* (minimal solver + RANSAC) underlies our 5-point protected init in `PROJECT_DEFINITION.md §4.1` (`FR-9`).
+* **5-point (calibrated, monocular)** — exactly five correspondences determine `E` up to scale. Solved via the demélan–pitié polynomial (Hartley & Zisserman §11.6, Nistér 2004). Returns up to 10 real solutions; cheirality picks the right one. We do **not** use 5-point directly because we have stereo — but the *same idea* (minimal solver + RANSAC) underlies our protected static-class RANSAC initialization in `stereo_vo/pose_estimation.py` (`PROJECT_DEFINITION.md §2.1 & §2.3`).
 * **7-point (uncalibrated)** — only seven correspondences determine `F`; linear system gives a 1-D family; pick `F` with `det F = 0`. Used for `cv2.findFundamentalMat` in the ORB baseline.
 
 OpenCV's `cv2.findEssentialMat` wraps the 5-point solver (RANSAC or LMedS); `cv2.recoverPose` does the SVD + cheirality for us.
@@ -165,7 +165,7 @@ It does **not**:
 * use prior information (object class, time of day, motion model);
 * handle the case where an entire **rigid moving cluster** (a car) is geometrically self-consistent in itself (rigid-body motion) yet globally wrong relative to the static scene.
 
-That third point is the v0.2.0 punchline: a moving car is, *internally*, a perfectly consistent rigid 3D object — RANSAC cannot tell it apart from a static building of the same shape. **Random sampling + thresholding is not enough** — see §6.
+That third point is the core motivation of this pipeline: a moving car is, *internally*, a perfectly consistent rigid 3D object — RANSAC cannot tell it apart from a static building of the same shape. **Random sampling + thresholding is not enough** — see §6.
 
 ---
 
@@ -179,7 +179,7 @@ After RANSAC gives `(R, t)` and an inlier set `S ⊂ {1..N}`, BA jointly refines
 E(T, X)   =   Σ_{(i,j) ∈ S}   ρ( ‖ π(Tᵢ, Xⱼ) − xᵢⱼ ‖²_Σ )
 ```
 
-where `π(T, X)` is the projection of `X` through pose `T` into camera `i`, `Σ` is the per-pixel covariance (often isotropic `σ²I`), and `ρ(·)` is a robust loss (next section). This is the workhorse used by every modern VO/SLAM system — ORB-SLAM, VINS-Mono, OKVIS, DSO — and our hybrid `E` in `PROJECT_DEFINITION.md §4.4` is just BA with a weighted, multi-term `ρ`.
+where `π(T, X)` is the projection of `X` through pose `T` into camera `i`, `Σ` is the per-pixel covariance (often isotropic `σ²I`), and `ρ(·)` is a robust loss (next section). This is the workhorse used by every modern VO/SLAM system — ORB-SLAM, VINS-Mono, OKVIS, DSO — and our hybrid `E` in `PROJECT_DEFINITION.md §2.2` is just BA with a weighted, multi-term `ρ`.
 
 ### 4.2 Levenberg–Marquardt as IRLS on a quadratic surrogate
 
@@ -216,7 +216,7 @@ which is small (≈ 6 frames × 6 dof ≈ 36×36) and cheap to solve; the per-po
 
 ### 4.4 Marginalisation and sliding-window filter
 
-For a frame-to-frame VO we keep a sliding window of the last `W` keyframes (`W = 5..10`). When the window slides, the oldest pose is **marginalised** (Schur-complemented out, keeping its Hessian contribution) rather than dropped, to preserve the information it contributed. This is how VINS-Fusion stays bounded in time without losing accuracy — and how the v0.2.0 `E` in `PROJECT_DEFINITION.md §4.4` stays tractable when the compensated-object block grows.
+For a frame-to-frame VO we keep a sliding window of the last `W` keyframes (`W = 5..10`). When the window slides, the oldest pose is **marginalised** (Schur-complemented out, keeping its Hessian contribution) rather than dropped, to preserve the information it contributed. This is how VINS-Fusion stays bounded in time without losing accuracy — and how the hybrid `E` in `PROJECT_DEFINITION.md §2.2` stays tractable when the compensated-object block grows.
 
 ---
 
@@ -261,16 +261,16 @@ A robust loss trades **efficiency at the centre** for **breakdown in the tails**
 
 Every ρ in the table above treats every residual **individually and identically**. Two failure modes the project must own:
 
-1. **Clustered systematic outliers.** A whole car (40–50% of features in dense urban, per `PROJECT_DEFINITION.md §1.1`) moves *coherently*. Internally, the cluster is self-consistent — small residuals under the (wrong) cluster hypothesis. So IRLS does not down-weight it. The estimator is pulled *off-centre*, translation biased in particular (`t_err ↑`).
+1. **Clustered systematic outliers.** A whole car (40–50% of features in dense urban, per `PROJECT_DEFINITION.md §1`) moves *coherently*. Internally, the cluster is self-consistent — small residuals under the (wrong) cluster hypothesis. So IRLS does not down-weight it. The estimator is pulled *off-centre*, translation biased in particular (`t_err ↑`).
 2. **Coherent but rigid motion.** A second car moving parallel to the ego-camera satisfies the same essential-matrix equation as a static scene (any rigid motion is *some* `(R, t)`). With two moving cars, RANSAC might pick the car-cluster as the winning hypothesis.
 
 Both failures are independent of the kernel choice. They are properties of the **outlier generating process**, not of the cost function.
 
-That is the theoretical core of v0.2.0: replace the implicit "i.i.d. outliers" assumption with an explicit, learned, *class-prior* one — and let geometry re-disambiguate (3-frame residual in `PROJECT_DEFINITION.md §4.3-1`, `FR-14`).
+That is the theoretical core of our semantic-aware pipeline: replace the implicit "i.i.d. outliers" assumption with an explicit, learned, *class-prior* one — and let geometry re-disambiguate (3-frame residual in `PROJECT_DEFINITION.md §1`, `semantic/temporal_filter.py`).
 
 ---
 
-## 6. Why Dynamic Objects Break Robust Loss — and What v0.2.0 Adds
+## 6. Why Dynamic Objects Break Robust Loss — and What Semantic-Aware VO Adds
 
 ### 6.1 The bias, quantitatively
 
@@ -280,40 +280,40 @@ For a 2-camera setup with inlier noise `σ`, fraction `1 − ε` of inliers on a
 ‖ δt ‖   ∝   c · ‖v_cluster − v_static‖ / ( ε · N )
 ```
 
-i.e. **biased in proportion to cluster fraction** `c/N`. With `c/N = 0.4` (typical urban), translation can drift by tens of percent over a sequence — the "trajectory drift" mentioned in `PROJECT_DEFINITION.md §1.1`.
+i.e. **biased in proportion to cluster fraction** `c/N`. With `c/N = 0.4` (typical urban), translation can drift by tens of percent over a sequence — the "trajectory drift" mentioned in `PROJECT_DEFINITION.md §1`.
 
 Rotation is more robust than translation *only* because rotation constraints live in a tighter manifold (`SO(3)` vs `ℝ³`), and even that protection fails under a coherent rigid cluster.
 
 ### 6.2 Three properties classical robust losses do not have
 
-* **Class prior.** `cv2.solvePnPRansac` does not know what a car is. We use a per-pixel class and confidence map `P(class | pixel, t)` from real-time instance segmentation (**YOLOv8s-Seg**, `semantic/segmentation.py`).
-* **Temporal motion state.** Even with a perfect class prior, a parked car is *static*. Geometry decides via the 3-frame reprojection residual `‖e(t-2..t)‖` (`semantic/temporal_filter.py`).
-* **Per-object 6-DoF motion model.** When a rigid vehicle instance is classified *moving*, we fit `T_obj ∈ SE(3)` via ICP and **warp it to pseudo-static** (`semantic_vo/motion_compensation.py`), turning dynamic features into useful BA constraints instead of discarding them.
+* **Class & instance prior.** `cv2.solvePnPRansac` does not know what a car is. We use per-pixel class, confidence, and instance ID maps from real-time instance segmentation (**YOLOv8s-Seg**, `semantic/segmentation.py`), using the complement `~M` to protect Stage-1 static-anchor pose initialization.
+* **Threshold-free $\chi^2_2$ temporal motion state.** Even with a perfect class prior, a parked car is *static*. Geometry decides via 2/3-frame Mahalanobis $\chi^2_2$ testing (`t-2..t`) combining trimmed static-inlier covariance, analytical stereo-ray disparity uncertainty, core/halo mask morphology, 2-D directional coherence $\kappa_j$, and inter-frame Bayesian Log-Odds (`semantic/temporal_filter.py`).
+* **Decoupled per-object 6-DoF motion model.** When a rigid vehicle instance passes the dedicated ICP gate ($Z_{\text{med}} \le 28\text{ m}$), we fit `T_obj ∈ SE(3)` via core-preferential Kabsch/ICP and **warp it to pseudo-static** (`semantic_vo/motion_compensation.py`), turning dynamic features into useful BA constraints instead of discarding them.
 
-### 6.3 The five v0.2.0 levers, in theory
+### 6.3 The five semantic-aware levers, in theory
 
-(`PROJECT_DEFINITION.md §4.3` — implementation order: 1 → 2 → 4 → 5 → 3.)
+(`PROJECT_DEFINITION.md §1` — core components integrated across `M2 → M2b → M3`.)
 
 | # | Lever | Theoretical role |
 |---|---|---|
-| 1 | **Temporal consistency** | Re-classify every potentially-dynamic pixel by **motion**, not class alone. Splits `Car = moving ∪ parked`. Eliminates the 40–50% loss when deleting by class alone. |
-| 2 | **Soft-weighting in BA** | Replace binary inlier/outlier with `w_i ∈ [0,1]` from confidence and class LUT. Keeps the gradient information at low-weight points; the Hessian stays better-conditioned than under hard drop. |
-| 3 | **Motion compensation** ⭐ | Adds a new term `Σ w_sem · ‖ π(T_cam T_obj X) − x ‖²` that **uses** instead of discards moving points. Treated as extra pose variables in BA. |
+| 1 | **Threshold-free $\chi^2_2$ temporal check** | Re-classify every potentially-dynamic instance by **Mahalanobis motion + directional coherence + Log-Odds**, not class alone. Splits `Car = moving ∪ parked` without manual pixel thresholds. |
+| 2 | **Soft-weighting in Motion-Only BA** | Replace binary inlier/outlier with `w_i ∈ [0,1]` from confidence and class LUT. Keeps gradient information at low-weight points; the Hessian stays better-conditioned than under hard drop. |
+| 3 | **Decoupled 6-DoF motion compensation** ⭐ | Adds `Σ w_sem · ρ_Huber(‖ π(T_cam X_comp) − x ‖²)` on validated rigid vehicle clusters, **using** rather than discarding moving points. |
 | 4 | **Saliency sampling** | Replace uniform ORB sampling by `ρ(x,y) = α(1 − P_dyn) + β‖∇I‖`. Forces uniform static coverage → better Hessian conditioning, especially on highway where a car ahead would otherwise dominate. |
-| 5 | **Depth prior** | `λ ‖Z − D_sem‖²` where `D_sem = f · W_obj / w_bbox` (car ≈ 1.8 m, person ≈ 1.7 m). Counteracts stereo `Z = fB/d` scale drift under occlusion. |
+| 5 | **Depth prior** | `λ ρ_Huber((Z − D_sem)²)` where `D_sem = f · W_obj / w_bbox` (car ≈ 1.8 m, truck ≈ 2.5 m, bus ≈ 2.6 m, person ≈ 0.6 m). Counteracts stereo `Z = fB/d` scale drift under occlusion. |
 
 The common theoretical backbone: **class prior → confidence → weight or warp**. Robust losses are kept as a *fallback* on the residual of static points and as the `IRLS` re-weighting inside BA.
 
-### 6.4 Hybrid BA objective (recap of `PROJECT_DEFINITION.md §4.4`)
+### 6.4 Motion-Only Hybrid BA objective (recap of `PROJECT_DEFINITION.md §2.2`)
 
 ```
-E(T_cam, T_obj, X)  =
-        Σ_{i ∈ static}            ρ(  ‖ e_reproj(i) ‖²_Σ  )
-      + Σ_{j ∈ compensated}      w_sem(j) · ρ(  ‖ e_reproj(j) ‖²_Σ  )
-      + λ  Σ_{k ∈ prior}         ‖ Depth(k) − D_semantic(k) ‖²
+E(T_{t<-t-1})  =
+        Σ_{i ∈ static}            w_i · ρ_Huber(  ‖ e_reproj(i) ‖²  )
+      + Σ_{j ∈ compensated}      w_sem(j) · ρ_Huber(  ‖ e_reproj(j) ‖²  )
+      + λ  Σ_{k ∈ prior}         ρ_Huber( (Depth(k) − D_semantic(k))² )
 ```
 
-with `ρ` from §5 (Huber/soft_l1) and `w_sem` from class LUT (or `σ(c)` from confidence). If motion compensation is disabled the second term vanishes and we recover pure weighted BA — strictly better than hard removal because no constraints are deleted.
+with `ρ_Huber` from §5 and `w_i, w_sem` from class LUT (or `σ(c)` from confidence), optimizing the 6-DoF relative camera pose `T_{t<-t-1}` per frame against fixed frame-`(t-1)` stereo landmarks. If motion compensation is disabled the second term vanishes and we recover pure weighted Motion-Only BA.
 
 ---
 
@@ -325,13 +325,13 @@ with `ρ` from §5 (Huber/soft_l1) and `w_sem` from class LUT (or `σ(c)` from c
 * Triggs, B., McLauchlan, P., Hartley, R. & Fitzgibbon, A. *Bundle Adjustment — A Modern Synthesis*, ICCV 2000 (the BA bible; the IRLS / robust-loss derivations in §5 trace back to §4 of this paper).
 * Nistér, D. *An Efficient Solution to the Five-Point Relative Pose Problem*, PAMI 2004.
 * Geiger, A., Lenz, P. & Urtasun, R. *Are we ready for Autonomous Driving? The KITTI Vision Benchmark Suite*, CVPR 2012.
-* Sturm, J. *A Benchmark for the Evaluation of RGB-D SLAM Systems*, IROS 2012 — ATE / RPE definitions used in `PROJECT_DEFINITION.md §6.3`.
+* Sturm, J. *A Benchmark for the Evaluation of RGB-D SLAM Systems*, IROS 2012 — ATE / RPE definitions used in `PROJECT_DEFINITION.md §4`.
 
-**Dynamic / semantic VO baselines (the v0.2.0 comparison set)**
+**Dynamic / semantic VO baselines**
 
 * Bescós, B., Fácil, J. M., Civera, J. & Neira, J. *DynaSLAM: Tracking, Mapping and Inpainting in Dynamic Scenes*, RA-L 2018.
 * Yu, C. et al. *DS-SLAM: A Semantic Visual SLAM towards Dynamic Environments*, IROS 2018.
-* SaD-SLAM, DOT, DymSLAM — for completeness in the literature review (Week 3).
+* SaD-SLAM, DOT, DymSLAM — related dynamic SLAM literature.
 
 **Tooling**
 

@@ -1,6 +1,5 @@
 """Absolute Trajectory Error (ATE) computation with Umeyama SE(3) / Sim(3) alignment.
 
-Implements FR-23 & G2 (docs/PROJECT_DEFINITION.md §5.1 & §6.3).
 """
 
 from __future__ import annotations
@@ -77,7 +76,7 @@ def compute_ate(
     pred_poses: np.ndarray,
     align: str = "se3",
 ) -> dict[str, Any]:
-    """Compute Absolute Trajectory Error (ATE) statistics between GT and predicted trajectories (FR-23).
+    """Compute Absolute Trajectory Error (ATE) statistics between GT and predicted trajectories.
 
     Args:
         gt_poses: Ground-truth `SE(3)` poses of shape `(N, 4, 4)`.
@@ -109,7 +108,7 @@ def compute_ate(
         raise ValueError("Cannot compute ATE on empty trajectory")
 
     if align_mode == "none":
-        # Zero both trajectories at frame 0 (T_0 = I) per PROJECT_DEFINITION.md §6.3
+        # Zero both trajectories at frame 0 (T_0 = I)
         gt_zeroed = np.einsum("ij,njk->nik", np.linalg.inv(gt[0]), gt)
         pred_zeroed = np.einsum("ij,njk->nik", np.linalg.inv(pred[0]), pred)
         gt_xyz = gt_zeroed[:, :3, 3]

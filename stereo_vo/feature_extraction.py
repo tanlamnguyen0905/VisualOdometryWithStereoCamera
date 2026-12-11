@@ -1,6 +1,5 @@
 """Feature extraction module with SuperPoint / ORB / SIFT and Saliency-Guided Sampling.
 
-Implements FR-4 & FR-5 (docs/PROJECT_DEFINITION.md §4.1 & §5.1).
 """
 
 from __future__ import annotations
@@ -99,10 +98,7 @@ def extract(
     P_dyn: Optional[np.ndarray] = None,
     use_saliency: Optional[bool] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Extract keypoints, descriptors, and scores from an image with optional saliency sampling (FR-4, FR-5).
-
-    Contract (`PROJECT_DEFINITION.md §5.3 IR-4`):
-        `extract(img, cfg) -> (kpts, desc, scores)`
+    """Extract keypoints, descriptors, and scores from an image with optional saliency sampling.
 
     Args:
         img: Input image (`H x W` uint8 grayscale or `H x W x 3` BGR).

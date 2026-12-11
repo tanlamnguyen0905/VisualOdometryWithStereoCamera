@@ -1,6 +1,5 @@
 """Relative Pose Error (RPE) and KITTI Odometry segment drift (t_err [%], r_err [deg/100m]).
 
-Implements FR-24 & G2 (docs/PROJECT_DEFINITION.md §5.1 & §6.3).
 """
 
 from __future__ import annotations
@@ -49,10 +48,9 @@ def compute_rpe(
     delta_frames: int = 1,
     segment_lengths: Sequence[float] = KITTI_SEGMENT_LENGTHS,
 ) -> dict[str, Any]:
-    """Compute Relative Pose Error (RPE) per frame step and KITTI segment lengths (FR-24).
+    """Compute Relative Pose Error (RPE) per frame step and KITTI segment lengths.
 
-    Evaluates on the unaligned trajectories in KITTI camera coordinates (`cam0`) per
-    `PROJECT_DEFINITION.md §6.3`.
+    Evaluates on the unaligned trajectories in KITTI camera coordinates (`cam0`) 
 
     Args:
         gt_poses: Ground-truth `(N, 4, 4)` `SE(3)` poses.
@@ -98,7 +96,7 @@ def compute_rpe(
     trans_arr = np.asarray(trans_errors, dtype=np.float64)
     rot_arr = np.asarray(rot_errors, dtype=np.float64)
 
-    # Per-frame 1-step RPE arrays of length N (padded with 0.0 at index 0) for per_frame.csv (IR-3)
+    # Per-frame 1-step RPE arrays of length N (padded with 0.0 at index 0) for per_frame.csv
     per_frame_trans = np.zeros(n, dtype=np.float64)
     per_frame_rot = np.zeros(n, dtype=np.float64)
     for i in range(n - 1):

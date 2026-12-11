@@ -1,7 +1,4 @@
-"""Stereo 3D triangulation and depth recovery with object-size depth prior hook.
-
-Implements FR-7 & FR-18 hook (docs/PROJECT_DEFINITION.md §4.1, §4.3-5 & §5.1).
-"""
+"""Stereo 3D triangulation and depth recovery with object-size depth prior hook."""
 
 from __future__ import annotations
 
@@ -20,12 +17,12 @@ def triangulate_stereo(
     depth_prior_fn: Optional[Callable[[np.ndarray, np.ndarray, Sequence[Any], StereoCalibration, Mapping[str, Any]], np.ndarray]] = None,
     semantic_bboxes: Optional[Sequence[Any]] = None,
 ) -> dict[str, np.ndarray]:
-    """Recover 3D camera-frame coordinates `(X, Y, Z)` from rectified stereo matches (FR-7).
+    """Recover 3D camera-frame coordinates `(X, Y, Z)` from rectified stereo matches.
 
-    Uses the pinhole stereo formula (`THEORY_NOTE.md §1.2`):
+    Uses the pinhole stereo formula:
         `Z = (f * B) / d`,  `X = (u_L - cx) * Z / f`,  `Y = (v_L - cy) * Z / fy`
     and rejects invalid points outside `(min_depth, max_depth]` or with `d < min_disparity`.
-    Includes a hook for object-size depth prior regularization (`FR-18`).
+    Includes a hook for object-size depth prior regularization.
 
     Args:
         pts_l: Matched left keypoint pixel coordinates `(M, 2)` as `(u_L, v_L)`.
@@ -33,7 +30,7 @@ def triangulate_stereo(
         calib: `StereoCalibration` instance providing `f, fy, cx, cy, baseline`.
         cfg: Full YAML configuration dict or `triangulation` sub-dict.
         depth_prior_fn: Optional callable `(depths, pts_l, bboxes, calib, cfg) -> regularized_depths`
-            implementing `FR-18` (`semantic_vo/depth_prior.py`).
+            implementing (`semantic_vo/depth_prior.py`).
         semantic_bboxes: Optional sequence of semantic bounding boxes passed to `depth_prior_fn`.
 
     Returns:
@@ -85,7 +82,7 @@ def triangulate_stereo(
     pts_valid = pts[valid_indices]
     z_valid = depths[valid_indices].astype(np.float64)
 
-    # FR-18 Hook: apply object-size depth prior regularization when enabled
+    # Hook: apply object-size depth prior regularization when enabled
     if depth_prior_fn is not None and semantic_bboxes is not None:
         z_valid = np.asarray(
             depth_prior_fn(z_valid, pts_valid, semantic_bboxes, calib, cfg),

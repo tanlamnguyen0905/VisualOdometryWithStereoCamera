@@ -1,4 +1,4 @@
-"""Unit tests for ATE, RPE, and Diagnostics evaluation modules (FR-23..FR-26, G2)."""
+"""Unit tests for ATE, RPE, and trajectory/Hessian diagnostics modules."""
 
 from __future__ import annotations
 
@@ -84,7 +84,7 @@ def test_rpe_zero_on_identical_and_positive_under_drift() -> None:
 
 
 def test_diagnostics_hessian_and_scale_drift() -> None:
-    """Verify Hessian condition number, rank, and scale drift calculations (FR-26)."""
+    """Verify Hessian condition number, rank, and scale drift diagnostics."""
     gt = _make_synthetic_trajectory(num_poses=20, step_z=2.0)
     pred = gt.copy()
     pred[:, :3, 3] *= 1.10  # 10% scale expansion

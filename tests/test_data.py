@@ -1,4 +1,4 @@
-"""Unit tests for KITTI Odometry stereo data & calibration loader (FR-1..FR-3, DR-1..DR-7)."""
+"""Unit tests for the KITTI Odometry stereo data and calibration loader."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ SEQ_10_DIR = Path("data/sequences/09")
 
 
 def test_parse_kitti_calib_seq00_and_seq09() -> None:
-    """Verify FR-2: P0..P3 parsing, focal length f, principal point (cx, cy), and baseline B ~ 0.537m."""
+    """Verify P0..P3 parsing, focal length f, principal point (cx, cy), and baseline B ~ 0.537 m."""
     if not (SEQ_00_DIR / "calib.txt").exists():
         pytest.skip("data/sequences/00/calib.txt not present")
 
@@ -38,7 +38,7 @@ def test_parse_kitti_calib_seq00_and_seq09() -> None:
 
 
 def test_load_kitti_poses_and_roundtrip(tmp_path: Path) -> None:
-    """Verify FR-3 & FR-22: 12-float KITTI pose parsing into 4x4 SE(3) and round-trip saving."""
+    """Verify 12-float KITTI pose parsing into 4x4 SE(3) matrices and round-trip serialization."""
     gt_09_path = Path("data/sequences/09.txt")
     if not gt_09_path.exists():
         pytest.skip("data/sequences/09.txt not present")
@@ -59,7 +59,7 @@ def test_load_kitti_poses_and_roundtrip(tmp_path: Path) -> None:
 
 
 def test_kitti_stereo_sequence_validation_seq09() -> None:
-    """Verify FR-1: sequence metadata ordering, timestamps, and GT pose count matching on KITTI 09."""
+    """Verify sequence ordering, timestamps, and GT pose count alignment on KITTI 09."""
     if not SEQ_09_DIR.exists():
         pytest.skip("data/sequences/09 not present")
 

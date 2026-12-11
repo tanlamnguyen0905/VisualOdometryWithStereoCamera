@@ -1,4 +1,4 @@
-"""Semantic-aware VO filtering, soft-weighting, motion compensation, and depth prior (FR-15..FR-18)."""
+"""Instance-aware semantic VO fusion: selective hard filtering, soft-weighting, 6-DoF ICP motion compensation, and object-size depth priors."""
 
 from semantic_vo.depth_prior import regularize as regularize_depth_prior
 from semantic_vo.hard_filter import apply as apply_hard_filter

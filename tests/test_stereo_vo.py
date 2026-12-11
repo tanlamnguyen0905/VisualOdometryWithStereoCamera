@@ -1,4 +1,4 @@
-"""Unit tests for Stereo VO baseline modules (FR-4..FR-9, FR-20, FR-21)."""
+"""Unit tests for core geometric Stereo VO modules."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ def _make_dummy_calib() -> StereoCalibration:
 
 
 def test_saliency_rho_and_spatial_variance_gain() -> None:
-    """Verify FR-5: saliency sampling suppresses dense dynamic car cluster and increases static spatial variance by >=30%."""
+    """Verify saliency sampling suppresses dense dynamic car clusters and increases static spatial variance by >=30%."""
     h, w = 376, 1241
     grad = np.full((h, w), 0.3, dtype=np.float32)
     P_dyn = np.zeros((h, w), dtype=np.float32)
@@ -75,7 +75,7 @@ def test_saliency_rho_and_spatial_variance_gain() -> None:
 
 
 def test_triangulation_accuracy_and_invalid_rejection() -> None:
-    """Verify FR-7: Z = f*B/d matches theoretical depth within 1% and rejects invalid disparities/depths."""
+    """Verify Z = f*B/d matches theoretical depth within 1% and rejects invalid disparities/depths."""
     calib = _make_dummy_calib()
     pts_l = np.array(
         [
@@ -95,7 +95,7 @@ def test_triangulation_accuracy_and_invalid_rejection() -> None:
 
 
 def test_stereo_and_temporal_matching() -> None:
-    """Verify FR-6 & FR-8: stereo epipolar/disparity matching and temporal flow matching."""
+    """Verify stereo epipolar/disparity matching and temporal 3D-2D feature matching."""
     rng = np.random.default_rng(123)
     n = 80
     pts_l = np.column_stack((rng.uniform(100, 1100, n), rng.uniform(50, 320, n)))
@@ -126,7 +126,7 @@ def test_stereo_and_temporal_matching() -> None:
 
 
 def test_pose_estimation_protected_ransac_and_hybrid_ba() -> None:
-    """Verify FR-9, FR-20, FR-21: Protected init on {Road,Building,Pole} rejects moving car cluster."""
+    """Verify protected RANSAC initialization on {road, building, pole} rejects coherent moving car clusters."""
     calib = _make_dummy_calib()
     rng = np.random.default_rng(7)
 

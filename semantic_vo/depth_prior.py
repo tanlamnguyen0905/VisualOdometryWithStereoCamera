@@ -1,7 +1,4 @@
-"""Object-size semantic depth prior regularization (`FR-18`).
-
-Implements Direction #5 (`docs/PROJECT_DEFINITION.md §4.3-5`, `§5.1 FR-18`, `§5.3 IR-4`):
-    `depth_prior.regularize(depths, bboxes, cfg) -> depths_reg`
+"""Object-size semantic depth prior regularization.
 
 For detected semantic objects of known physical width `W_obj` (e.g., `car ≈ 1.8 m`,
 `truck ≈ 2.5 m`, `bus ≈ 2.6 m`, `person ≈ 0.6 m`), estimates a pinhole depth prior:
@@ -21,7 +18,7 @@ from scipy.ndimage import find_objects
 from semantic.segmentation import CITYSCAPES_CLASSES, CITYSCAPES_NAME_TO_ID
 from stereo_vo.dataset import StereoCalibration
 
-# Default physical object widths [m] matching configs/motion_comp.yaml (NFR-4: overridden by YAML)
+# Default physical object widths [m]
 DEFAULT_OBJECT_WIDTHS: dict[str, float] = {
     "car": 1.8,
     "truck": 2.5,
@@ -176,7 +173,7 @@ def compute_semantic_depths(
     cfg: Mapping[str, Any],
     fallback_depths: Optional[np.ndarray] = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute per-keypoint semantic depth prior `D_sem` from object bounding boxes (`FR-18`).
+    """Compute per-keypoint semantic depth prior `D_sem` from object bounding boxes.
 
     Args:
         pts2d: `(N, 2)` float64 `(u, v)` pixel coordinates.
@@ -233,10 +230,7 @@ def regularize(
     pts2d: Optional[np.ndarray] = None,
     focal_length: float = 718.856,
 ) -> np.ndarray:
-    """Regularize triangulated stereo depths with object-size priors (`FR-18, IR-4`).
-
-    Contract (`PROJECT_DEFINITION.md §5.3 IR-4`):
-        `depth_prior.regularize(depths, bboxes, cfg) -> depths_reg`
+    """Regularize triangulated stereo depths with object-size priors.
 
     Minimizes `(z - z_stereo)^2 + lambda * (z - D_sem)^2` per point:
         `z_reg = (z_stereo + lambda * D_sem) / (1.0 + lambda)`
@@ -252,7 +246,7 @@ def regularize(
 
     Returns:
         `(N,)` float64 regularized depths in meters. Returns an unchanged copy when
-        `depth_prior.enabled` is `False` or `lambda <= 0` (`NFR-3`).
+        `depth_prior.enabled` is `False` or `lambda <= 0`.
     """
     z = np.asarray(depths, dtype=np.float64).reshape(-1)
     n = len(z)

@@ -1,6 +1,6 @@
 """Semantic Saliency Sampling for uniform static keypoint distribution.
 
-Implements FR-5 (Direction #4 in docs/PROJECT_DEFINITION.md §4.3-4 & §5.1):
+Implements 
     rho(x, y) = alpha * (1 - P_dyn(x, y)) + beta * ||grad I(x, y)||
 
 Enforces uniform spatial coverage on static structures (Road, Building, Pole) and suppresses
@@ -57,7 +57,7 @@ def rho(
     grad: np.ndarray,
     cfg: Mapping[str, Any],
 ) -> np.ndarray:
-    """Compute normalized semantic saliency density map `ρ(x, y) = α(1 - P_dyn) + β‖∇I‖` (FR-5).
+    """Compute normalized semantic saliency density map `ρ(x, y) = α(1 - P_dyn) + β‖∇I‖`.
 
     Args:
         P_dyn: Per-pixel dynamic probability map of shape `(H, W)` in `[0, 1]`, or None (treated as 0).
@@ -106,7 +106,7 @@ def saliency_weighted_nms(
     grid_rows: int = 4,
     grid_cols: int = 8,
 ) -> np.ndarray:
-    """Select up to `nfeatures` keypoints via grid-stratified `ρ(x, y)`-weighted NMS (FR-5).
+    """Select up to `nfeatures` keypoints via grid-stratified `ρ(x, y)`-weighted NMS.
 
     Divides the image into `grid_rows x grid_cols` cells and allocates quota proportional to each
     cell's mean static saliency, enforcing uniform spatial coverage across static regions (e.g.

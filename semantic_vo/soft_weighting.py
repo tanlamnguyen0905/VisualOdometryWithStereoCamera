@@ -1,13 +1,10 @@
-"""Adaptive semantic soft-weighting for Bundle Adjustment (`M2b`).
-
-Implements FR-16 (docs/PROJECT_DEFINITION.md §4.3-2 & §5.1) and IR-4:
-    `soft_weighting.weights(C, labels, is_moving, cfg) -> W`
+"""Adaptive semantic soft-weighting for Bundle Adjustment.
 
 Instead of binary 0/1 hard deletion, assigns each correspondence a continuous weight
 `w_i in [w_min, w_max]` (default `[0.30, 0.95]`) derived from semantic class, 3-frame
 temporal motion state (parked vs. moving), and segmentation confidence `c_i in [0, 1]`.
 Downstream Hybrid BA (`stereo_vo/pose_estimation.py::refine_hybrid_ba`) scales each
-Jacobian / residual row by `sqrt(w_i)` while preserving Huber robust loss (`FR-20, FR-21`).
+Jacobian / residual row by `sqrt(w_i)` while preserving Huber robust loss.
 
 Weighting modes (`soft_weight.mode` in YAML):
     - `"lut"` (default): Class-and-motion lookup table modulated by `alpha` and confidence `c_i`:
@@ -27,7 +24,7 @@ import numpy as np
 from semantic.dynamic_mask import sample_at
 from semantic.segmentation import CITYSCAPES_CLASSES, CITYSCAPES_NAME_TO_ID, IGNORE_LABEL
 
-# Default class LUT matching configs/soft_weight.yaml (NFR-4: always overridden by YAML cfg)
+# Default class LUT matching configs/soft_weight.yaml
 DEFAULT_WEIGHT_TABLE: dict[str, float] = {
     "road": 0.95,
     "building": 0.95,
@@ -206,10 +203,7 @@ def weights(
     pts2d: Optional[np.ndarray] = None,
     as_matrix: bool = False,
 ) -> np.ndarray:
-    """Compute adaptive soft weights `W` for weighted Bundle Adjustment (`FR-16, IR-4`).
-
-    Contract (`PROJECT_DEFINITION.md §5.3 IR-4`):
-        `soft_weighting.weights(C, labels, is_moving, cfg) -> W`
+    """Compute adaptive soft weights `W` for weighted Bundle Adjustment.
 
     Args:
         C: Semantic confidence `c_i in [0, 1]` as `(N,)` 1-D array, `(H, W)` 2-D map (requires
@@ -227,7 +221,7 @@ def weights(
     Returns:
         `(N,)` float64 weight vector (or `(N, N)` diagonal matrix if `as_matrix=True`) with entries
         bounded in `[w_min, w_max]` (default `[0.30, 0.95]`). When `soft_weight.enabled` is `False`,
-        returns uniform ones (`NFR-3`).
+        returns uniform ones.
     """
     n = _resolve_length(C, labels, is_moving, pts2d)
     if n == 0:

@@ -1,7 +1,6 @@
 """Frame-to-frame temporal feature matching with optical-flow and dynamic velocity gating.
 
-Implements FR-8 (docs/PROJECT_DEFINITION.md §4.1 & §5.1).
-"""
+""" 
 
 from __future__ import annotations
 
@@ -26,12 +25,12 @@ def match_temporal(
     P_dyn_curr: Optional[np.ndarray] = None,
     max_flow_px: float = 150.0,
 ) -> dict[str, np.ndarray]:
-    """Match triangulated landmarks from frame `t-1` to 2D keypoints in frame `t` (FR-8).
+    """Match triangulated landmarks from frame `t-1` to 2D keypoints in frame `t`.
 
     Enforces:
         1. Lowe's descriptor ratio test (`matcher.ratio`, default `0.75`).
         2. Maximum 2D optical-flow displacement `||x_curr - x_prev|| <= max_flow_px`.
-        3. Dynamic velocity gate (`FR-8`): if `P_dyn_prev` / `P_dyn_curr` are provided, rejects
+        3. Dynamic velocity gate: if `P_dyn_prev` / `P_dyn_curr` are provided, rejects
            matches on high-`P_dyn` regions whose 2-frame optical flow deviates strongly from the
            median static scene flow.
 
@@ -122,7 +121,7 @@ def match_temporal(
     pts_curr_m = kp_curr[idx_curr_arr]
     flows = pts_curr_m - pts_prev_m
 
-    # FR-8: 2-frame P_dyn-averaged velocity gate
+    # 2-frame P_dyn-averaged velocity gate
     if (P_dyn_prev is not None or P_dyn_curr is not None) and len(flows) >= 8:
         h, w = (P_dyn_curr if P_dyn_curr is not None else P_dyn_prev).shape[:2]  # type: ignore[union-attr]
         p_sum = np.zeros(len(flows), dtype=np.float64)

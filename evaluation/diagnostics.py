@@ -1,9 +1,8 @@
 """Auxiliary VO diagnostics: Hessian conditioning, scale drift, inlier gain, and mask statistics.
 
-Implements FR-26 & G2 (docs/PROJECT_DEFINITION.md §5.1 & §6.3).
 """
 
-from __future__ import annotations
+from __future__ import annotations  
 
 import argparse
 import csv
@@ -18,7 +17,7 @@ def compute_hessian_diagnostics(
     jacobian: np.ndarray,
     weights: Optional[np.ndarray] = None,
 ) -> dict[str, float]:
-    """Compute condition number and numerical rank of the pose normal matrix `H = J^T W J` (FR-26).
+    """Compute condition number and numerical rank of the pose normal matrix `H = J^T W J`.
 
     Args:
         jacobian: Residual Jacobian `J` of shape `(M, D)` (commonly `D = 6` for `SE(3)` pose).
@@ -48,7 +47,7 @@ def compute_hessian_diagnostics(
 
 
 def compute_scale_drift(gt_poses: np.ndarray, pred_poses: np.ndarray) -> float:
-    """Compute relative translational scale drift `| ||t_pred|| - ||t_gt|| | / ||t_gt||` (FR-26).
+    """Compute relative translational scale drift `| ||t_pred|| - ||t_gt|| | / ||t_gt||`.
 
     Args:
         gt_poses: `(N, 4, 4)` ground-truth `SE(3)` poses.
@@ -78,7 +77,7 @@ def summarize_diagnostics(
     per_frame_records: Optional[Sequence[Mapping[str, Any]]] = None,
     inlier_threshold: int = 20,
 ) -> dict[str, Any]:
-    """Aggregate trajectory and per-frame VO diagnostics (FR-26).
+    """Aggregate trajectory and per-frame VO diagnostics.
 
     Args:
         gt_poses: `(N, 4, 4)` ground-truth `SE(3)` poses.
@@ -145,7 +144,7 @@ def summarize_diagnostics(
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for `python -m evaluation.diagnostics`."""
-    parser = argparse.ArgumentParser(description="Compute VO auxiliary diagnostics (FR-26).")
+    parser = argparse.ArgumentParser(description="Compute VO auxiliary diagnostics.")
     parser.add_argument("--gt", type=Path, required=True, help="Path to ground-truth KITTI poses (.txt)")
     parser.add_argument("--pred", type=Path, required=True, help="Path to predicted KITTI poses (.txt)")
     parser.add_argument("--per-frame", type=Path, default=None, help="Optional per_frame.csv path")

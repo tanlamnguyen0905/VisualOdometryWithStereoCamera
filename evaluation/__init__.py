@@ -1,6 +1,6 @@
-"""Evaluation package for Stereo Visual Odometry (ATE, RPE, Diagnostics).
+"""Trajectory evaluation and visualization package (`ATE`, `RPE`, diagnostics, BEV/3-D plots).
 
-Implements FR-23..FR-26 & Gate G2 (docs/PROJECT_DEFINITION.md §5.1 & §6.3).
+See `docs/PROJECT_DEFINITION.md §4` for metric conventions and evaluation protocols.
 """
 
 from __future__ import annotations

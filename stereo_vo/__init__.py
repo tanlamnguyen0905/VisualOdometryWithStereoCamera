@@ -1,10 +1,10 @@
-"""Stereo Visual Odometry baseline package (`stereo_vo`).
+"""Stereo Visual Odometry core geometry package (`stereo_vo`).
 
 Exposes:
-    - Data & calibration loaders (`FR-1..FR-3`, `FR-22`)
-    - Feature extraction & semantic saliency sampling (`FR-4, FR-5`)
-    - Stereo matching, triangulation & temporal matching (`FR-6..FR-8`)
-    - Protected RANSAC pose estimation & Hybrid Bundle Adjustment (`FR-9, FR-20, FR-21`)
+    - KITTI stereo sequence and calibration loaders (`dataset.py`)
+    - Feature extraction and semantic saliency grid-NMS (`feature_extraction.py`, `saliency.py`)
+    - Rectified stereo matching, triangulation, and temporal matching (`stereo_matching.py`, `triangulation.py`, `temporal_matching.py`)
+    - PnP RANSAC pose estimation and 2-view Motion-Only Hybrid BA (`pose_estimation.py`, `pipeline.py`)
 """
 
 from __future__ import annotations

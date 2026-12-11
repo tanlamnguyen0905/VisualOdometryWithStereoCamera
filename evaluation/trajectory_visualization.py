@@ -1,7 +1,5 @@
 """Trajectory visualization (2D BEV / 3D Plotly & Matplotlib) and camera feature overlays.
 
-Implements Phase 2.5.2 & FR-27 (docs/PROJECT_DEFINITION.md §5.1 & docs/TASK.md §2).
-
 CLI Usage:
     python -m evaluation.trajectory_visualization --gt data/sequences/09.txt --pred experiments/baseline/poses_pred.txt --out experiments/baseline/trajectory.png
 """
@@ -16,7 +14,7 @@ import numpy as np
 
 from evaluation.ate import compute_ate
 
-# Keypoint visualization status codes (Phase 2.5 & Phase 4)
+# Keypoint visualization status codes matching `stereo_vo.pipeline`
 KP_STATIC_INLIER = 0
 KP_PARKED_CAR_RETAINED = 1
 KP_DYNAMIC_REJECTED = 2
@@ -28,16 +26,16 @@ try:
 except ImportError:  # pragma: no cover
     cv2 = None  # type: ignore[assignment]
 
-# RGB color palette for keypoint status overlays (docs/TASK.md §2.5.2)
+# RGB color palette for keypoint status overlays 
 STATUS_COLORS_RGB: dict[int, tuple[int, int, int]] = {
     KP_STATIC_INLIER: (46, 204, 113),        # Green: static RANSAC/BA inliers
-    KP_PARKED_CAR_RETAINED: (241, 196, 15),  # Yellow: parked car keypoints retained (FR-14)
-    KP_DYNAMIC_REJECTED: (231, 76, 60),      # Red: dynamic moving keypoints rejected (FR-15)
-    KP_MOTION_COMPENSATED: (155, 89, 182),   # Purple: ICP motion-compensated points (FR-17)
+    KP_PARKED_CAR_RETAINED: (241, 196, 15),  # Yellow: parked car keypoints retained 
+    KP_DYNAMIC_REJECTED: (231, 76, 60),      # Red: dynamic moving keypoints rejected 
+    KP_MOTION_COMPENSATED: (155, 89, 182),   # Purple: ICP motion-compensated points
     KP_GEOMETRIC_OUTLIER: (149, 165, 166),   # Gray: geometric RANSAC outliers
 }
 
-# Subtle Cityscapes RGB palette for alpha-blending static & dynamic semantic classes (Phase 3.6)
+# Subtle Cityscapes RGB palette for alpha-blending static & dynamic semantic classes
 CITYSCAPES_PALETTE_RGB: dict[int, tuple[int, int, int]] = {
     0: (128, 64, 128),    # road
     1: (244, 35, 232),    # sidewalk
@@ -310,7 +308,7 @@ def render_feature_overlay(
     else:
         raise ValueError(f"Unsupported image shape {arr.shape}")
 
-    # Phase 3.6: Alpha-blend semantic classes, instances, or motion masks underneath keypoints
+    # Alpha-blend semantic classes, instance IDs, or moving/parked masks underneath keypoints
     if (
         semantic_labels is not None
         or dynamic_mask is not None
@@ -371,7 +369,7 @@ def plot_trajectory_bev_matplotlib(
     title: str = "Bird's-Eye View Trajectory (X-Z Plane)",
     out_path: Optional[Path] = None,
 ) -> Any:
-    """Create a Matplotlib 2D Bird's-Eye View (`X-Z`) trajectory plot and optionally save to disk (`FR-27`)."""
+    """Create a Matplotlib 2D Bird's-Eye View (`X-Z`) trajectory plot and optionally save to disk."""
     import matplotlib.pyplot as plt
 
     pred_xyz, gt_xyz = align_poses_for_plot(pred_poses, gt_poses, align=align)
@@ -541,7 +539,7 @@ def build_plotly_trajectory_3d(
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI entry point for `python -m evaluation.trajectory_visualization`."""
-    parser = argparse.ArgumentParser(description="Plot 2D Bird's-Eye View trajectory (FR-27).")
+    parser = argparse.ArgumentParser(description="Plot 2D Bird's-Eye View trajectory.")
     parser.add_argument("--gt", type=Path, required=False, default=None, help="Ground-truth poses file")
     parser.add_argument("--pred", type=Path, required=True, help="Predicted poses file")
     parser.add_argument("--align", type=str, default="se3", choices=("none", "se3", "sim3"))

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate publication-quality Pareto tradeoff, error curve, and Hessian diagnostic plots.
 
-Implements FR-27 (docs/PROJECT_DEFINITION.md §5.1 & docs/TASK.md §2 Phase 5.5b & §4.2):
+Produces three figures from completed run directories (`docs/PROJECT_DEFINITION.md §3.4`):
     - `tradeoff.png`   : Runtime [ms/frame] vs. ATE RMSE [m] & RPE r_err [deg/100m] Pareto frontier
     - `error_curve.png`: Per-frame ATE RMSE [m] & step RPE [m] curves from `per_frame.csv`
     - `hessian.png`    : Per-frame Hessian condition number `cond(H)` (log scale) & inlier count
@@ -277,7 +277,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for `scripts/plot_pareto.py`."""
     p = argparse.ArgumentParser(
         prog="plot_pareto.py",
-        description="Generate Pareto tradeoff, error curve, and Hessian diagnostic plots (FR-27).",
+        description="Generate Pareto tradeoff, error curve, and Hessian diagnostic plots.",
     )
     p.add_argument(
         "--runs",
