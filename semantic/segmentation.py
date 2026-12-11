@@ -1,6 +1,8 @@
-"""Real-time semantic segmentation with offline mask cache and confidence/latency skip guard.
+"""Real-time instance-aware semantic segmentation (YOLOv8s-Seg) with offline cache and skip guard.
 
-Implements FR-10, FR-12, FR-13 (docs/PROJECT_DEFINITION.md §4.1, §5.1) and NFR-2 / NFR-7.
+Produces synchronized `(H, W)` per-pixel class `labels` (semantic level), `confidence`, and
+`instance_ids` (instance level) consumed by downstream masking, 3-frame voting, ICP compensation,
+and object-size depth priors.
 
 Label space:
     Output labels follow the **Cityscapes trainId** convention used across the project
@@ -9,11 +11,11 @@ Label space:
     train -> 16, motorcycle -> 17, bicycle -> 18). Every other pixel is `IGNORE_LABEL = 255`
     (COCO has no `road / building / pole` classes).
 
-Offline cache layout (FR-12):
+Offline cache layout:
     data/masks/<seq_name>/<frame:06d>.npz   -> labels (uint8), confidence (float16), instance_ids (int32)
     data/masks/<seq_name>/<frame:06d>.png   -> binary dynamic-mask preview (0 / 255)
 
-CLI (FR-12 offline precomputation):
+CLI (offline mask precomputation):
     python -m semantic.segmentation --config configs/hard_temporal.yaml --seq data/sequences/09 --offline
     python -m semantic.segmentation --config configs/hard_temporal.yaml --seq data/sequences/09 --offline --frames 0:200
 """
@@ -25,7 +27,7 @@ import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -71,7 +73,7 @@ DEFAULT_DYNAMIC_CLASSES: tuple[str, ...] = ("person", "car", "truck", "bus", "mo
 
 @dataclass
 class SegmentationResult:
-    """Per-frame segmentation output (FR-10).
+    """Per-frame segmentation output.
 
     Attributes:
         labels: `(H, W)` uint8 Cityscapes trainId map (`255` = unknown / not segmented).
@@ -79,7 +81,7 @@ class SegmentationResult:
         instance_ids: `(H, W)` int32 instance index map (`0` = background, `1..N` = instances).
         latency_ms: Inference wall-clock time in milliseconds (0 when loaded from cache).
         source: `"online"`, `"cache"`, or `"disabled"`.
-        skipped: True if the FR-13 guard decided to fall back to geometric-only VO.
+        skipped: True if the confidence/latency guard fell back to geometric-only VO.
         skip_reason: `""`, `"low_confidence"`, `"latency"`, or `"disabled"`.
         num_instances: Number of detected instances retained.
     """
@@ -113,11 +115,26 @@ def _to_numpy(x: Any) -> np.ndarray:
     return np.asarray(x)
 
 
-def _semantic_cfg(cfg: Mapping[str, Any]) -> Mapping[str, Any]:
+def get_semantic_cfg(cfg: Mapping[str, Any]) -> Mapping[str, Any]:
     """Return the `semantic` sub-dict of a full config (or the dict itself if already flat)."""
     if isinstance(cfg, Mapping) and isinstance(cfg.get("semantic"), Mapping):
         return cfg["semantic"]
     return cfg if isinstance(cfg, Mapping) else {}
+
+
+def mask_for_class_ids(labels: np.ndarray, class_ids: Iterable[int]) -> np.ndarray:
+    """Return a boolean mask where `labels` matches any ID in `class_ids` (O(1) LUT for uint8)."""
+    arr = np.asarray(labels)
+    id_list = [int(cid) for cid in class_ids]
+    if not id_list:
+        return np.zeros(arr.shape, dtype=bool)
+    if arr.dtype == np.uint8:
+        lut = np.zeros(256, dtype=bool)
+        for cid in id_list:
+            if 0 <= cid < 256:
+                lut[cid] = True
+        return lut[arr]
+    return np.isin(arr, id_list)
 
 
 def empty_result(height: int, width: int, source: str = "disabled", skip_reason: str = "disabled") -> SegmentationResult:
@@ -143,16 +160,16 @@ def empty_result(height: int, width: int, source: str = "disabled", skip_reason:
 
 
 class SemanticSegmenter:
-    """YOLOv8-Seg wrapper producing Cityscapes-style label / confidence maps (FR-10, FR-12, FR-13).
+    """YOLOv8-Seg wrapper producing Cityscapes-style label / confidence maps.
 
     Args:
         cfg: Full YAML config (uses the `semantic` section) or the `semantic` sub-dict. Keys:
-            - `model` (str): checkpoint name/path, e.g. `yolov8n-seg` (`.pt` appended if missing).
+            - `model` (str): checkpoint name/path, e.g. `yolov8s-seg.pt`.
             - `classes` (list[str]): dynamic classes to detect (default 6 classes).
             - `threshold` (float): detection confidence threshold (default 0.5).
             - `iou` (float): NMS IoU threshold (default 0.5).
-            - `tau_conf` (float): FR-13 skip if `mean(C[M==1]) < tau_conf` (default 0.3).
-            - `latency_budget_ms` (float): FR-13 / NFR-2 budget (default 40.0).
+            - `tau_conf` (float): skip if `mean(C[M==1]) < tau_conf` (default 0.3).
+            - `latency_budget_ms` (float): budget (default 40.0).
             - `enforce_latency_budget` (bool): skip frames exceeding the budget (default False,
               latency is always logged; use the offline cache for budget-free experiments).
             - `imgsz` (int): inference size (default 640).
@@ -168,7 +185,10 @@ class SemanticSegmenter:
         offline_dir: Optional[Path | str] = None,
         model: Any = None,
     ) -> None:
-        sem = _semantic_cfg(cfg)
+        sem = get_semantic_cfg(cfg)
+        path_cfg = cfg.get("path", {}) if isinstance(cfg, Mapping) and isinstance(cfg.get("path"), Mapping) else {}
+        raw_model_dir = path_cfg.get("model")
+        self.model_dir: Optional[Path] = Path(str(raw_model_dir)) if raw_model_dir else None
         self.model_name = str(sem.get("model", "yolov8s-seg.pt"))
         self.classes = [str(c).lower().strip() for c in sem.get("classes", DEFAULT_DYNAMIC_CLASSES)]
         self.threshold = float(sem.get("threshold", 0.5))
@@ -177,7 +197,6 @@ class SemanticSegmenter:
         self.latency_budget_ms = float(sem.get("latency_budget_ms", 40.0))
         self.enforce_latency_budget = bool(sem.get("enforce_latency_budget", False))
         self.imgsz = int(sem.get("imgsz", 640))
-        self.half = bool(sem.get("half", True))
         self.offline_dir = Path(offline_dir) if offline_dir is not None else None
         self.device = device
         self._model = model
@@ -210,15 +229,24 @@ class SemanticSegmenter:
             os.environ.setdefault("YOLO_OFFLINE", "True")
             from ultralytics import YOLO
 
+            candidates: list[Path] = []
+            if self.model_dir is not None:
+                candidates.extend([
+                    self.model_dir / self.model_name,
+                    self.model_dir / f"{self.model_name}.pt",
+                    self.model_dir / "yolov8s-seg.pt",
+                ])
+            candidates.extend([
+                Path(self.model_name),
+                Path(f"{self.model_name}.pt"),
+                Path("yolov8s-seg.pt"),
+            ])
+
             weights = self.model_name
-            if not Path(weights).exists():
-                for candidate in (
-                    Path(f"{weights}.pt"),
-                    Path("yolov8s-seg.pt"),
-                ):
-                    if candidate.exists():
-                        weights = str(candidate)
-                        break
+            for candidate in candidates:
+                if candidate.is_file():
+                    weights = str(candidate)
+                    break
 
             self._model = YOLO(weights)
             self.device = self._resolve_device()
@@ -260,7 +288,7 @@ class SemanticSegmenter:
         """Run one dummy inference so CUDA kernel compilation does not pollute latency logs."""
         self._infer(np.zeros((height, width, 3), dtype=np.uint8))
 
-    # ------------------------------------------------------------------ cache (FR-12)
+    # ------------------------------------------------------------------ offline cache
     def cache_path(self, frame_idx: int) -> Optional[Path]:
         """Return the `.npz` cache path for a frame, or None when no cache dir is configured."""
         if self.offline_dir is None:
@@ -268,7 +296,7 @@ class SemanticSegmenter:
         return self.offline_dir / f"{int(frame_idx):06d}.npz"
 
     def load_cached(self, frame_idx: int) -> Optional[SegmentationResult]:
-        """Load a cached segmentation result if present (FR-12).
+        """Load a cached segmentation result if present.
 
         Args:
             frame_idx: Frame index.
@@ -294,7 +322,7 @@ class SemanticSegmenter:
         return result
 
     def save_cached(self, frame_idx: int, result: SegmentationResult) -> Path:
-        """Save a segmentation result to `<offline_dir>/<frame>.npz` plus a binary `.png` preview (FR-12).
+        """Save a segmentation result to `<offline_dir>/<frame>.npz` plus a binary `.png` preview.
 
         Args:
             frame_idx: Frame index.
@@ -319,7 +347,7 @@ class SemanticSegmenter:
             cv2.imwrite(str(path.with_suffix(".png")), preview)
         return path
 
-    # ------------------------------------------------------------------ inference (FR-10)
+    # ------------------------------------------------------------------ inference
     def _infer(self, image_bgr: np.ndarray) -> list[Any]:
         """Run YOLO prediction."""
         model = self._ensure_model()
@@ -397,22 +425,15 @@ class SemanticSegmenter:
 
         return SegmentationResult(labels, conf_map, inst_map, num_instances=inst_counter, class_counts=counts)
 
-    # ------------------------------------------------------------------ skip guard (FR-13)
+    # ------------------------------------------------------------------ skip guard
     def _apply_guard(self, result: SegmentationResult) -> None:
-        """Apply the FR-13 confidence / latency guard in-place.
+        """Apply the confidence / latency skip guard in-place.
 
         Skips when mean confidence on dynamic pixels < tau_conf or latency > budget.
         Frames without any dynamic pixel are not skipped.
         """
         dyn_ids = {CITYSCAPES_NAME_TO_ID[c] for c in self.classes if c in CITYSCAPES_NAME_TO_ID}
-        if result.labels.dtype == np.uint8:
-            lut = np.zeros(256, dtype=bool)
-            for cid in dyn_ids:
-                if 0 <= cid < 256:
-                    lut[cid] = True
-            dyn = lut[result.labels]
-        else:
-            dyn = np.isin(result.labels, list(dyn_ids))
+        dyn = mask_for_class_ids(result.labels, dyn_ids)
         if np.any(dyn) and float(np.mean(result.confidence[dyn])) < self.tau_conf:
             result.skipped, result.skip_reason = True, "low_confidence"
             return
@@ -423,7 +444,7 @@ class SemanticSegmenter:
 
     # ------------------------------------------------------------------ public API
     def segment(self, image: np.ndarray, frame_idx: Optional[int] = None) -> SegmentationResult:
-        """Segment one frame (cache first, then online inference) and apply the FR-13 guard.
+        """Segment one frame (cache first, then online inference) and apply the guard.
 
         Args:
             image: `(H, W)` grayscale or `(H, W, 3)` BGR uint8 image (KITTI `image_0` is grayscale).
@@ -460,7 +481,7 @@ class SemanticSegmenter:
 
 
 def segment(image: np.ndarray, cfg: Mapping[str, Any], segmenter: Optional[SemanticSegmenter] = None) -> SegmentationResult:
-    """Functional convenience wrapper around `SemanticSegmenter.segment` (FR-10).
+    """Functional convenience wrapper around `SemanticSegmenter.segment`.
 
     Args:
         image: Input grayscale or BGR image.
@@ -474,7 +495,7 @@ def segment(image: np.ndarray, cfg: Mapping[str, Any], segmenter: Optional[Seman
     return seg.segment(image)
 
 
-# ---------------------------------------------------------------------- CLI (FR-12)
+# ---------------------------------------------------------------------- CLI
 def _parse_frames(spec: Optional[str], total: int) -> tuple[int, int]:
     """Parse `start:end` frame spec into an inclusive-exclusive range clipped to `[0, total]`."""
     if not spec:
@@ -486,12 +507,12 @@ def _parse_frames(spec: Optional[str], total: int) -> tuple[int, int]:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """CLI entry: precompute offline masks for a KITTI sequence (`--offline`, FR-12)."""
+    """CLI entry: precompute offline masks for a KITTI sequence (`--offline`)."""
     import yaml
 
     from stereo_vo.dataset import KittiStereoSequence
 
-    parser = argparse.ArgumentParser(description="YOLOv8-Seg offline mask precomputation (FR-12).")
+    parser = argparse.ArgumentParser(description="YOLOv8-Seg offline mask precomputation.")
     parser.add_argument("--config", type=Path, default=Path("configs/hard_temporal.yaml"))
     parser.add_argument("--seq", type=Path, required=True, help="KITTI sequence dir, e.g. data/sequences/09")
     parser.add_argument("--offline", action="store_true", help="Write masks to the cache directory")

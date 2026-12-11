@@ -1,12 +1,10 @@
 """Dynamic mask, confidence map, and dynamic probability map construction.
 
-Implements FR-11 (docs/PROJECT_DEFINITION.md §4.1, §5.1) with the IR-4 contract:
-    `dynamic_mask.build_mask(seg, conf, cfg) -> (M, C, P_dyn)`
-
+Provides `build_mask(seg, conf, cfg) -> (M, C, P_dyn)`:
     - `M(x, y) = 1` iff the pixel label belongs to the dynamic set `D` (after optional dilation `r`)
     - `C(x, y) = c(x, y)` on dynamic pixels, else 0
-    - `P_dyn(x, y)` in `[0, 1]`: dynamic probability consumed by the saliency sampler (FR-5),
-      stereo matching gate (FR-6) and temporal velocity gate (FR-8)
+    - `P_dyn(x, y)` in `[0, 1]`: dynamic probability consumed by the saliency sampler,
+      stereo matching gate, and temporal velocity gate.
 """
 
 from __future__ import annotations
@@ -19,7 +17,8 @@ from semantic.segmentation import (
     CITYSCAPES_NAME_TO_ID,
     DEFAULT_DYNAMIC_CLASSES,
     SegmentationResult,
-    _semantic_cfg,
+    get_semantic_cfg,
+    mask_for_class_ids,
 )
 
 try:
@@ -37,13 +36,13 @@ def dynamic_class_ids(cfg: Mapping[str, Any]) -> list[int]:
     Returns:
         Sorted list of Cityscapes trainIds for the configured dynamic classes.
     """
-    sem = _semantic_cfg(cfg)
+    sem = get_semantic_cfg(cfg)
     names = [str(c).lower().strip() for c in sem.get("classes", DEFAULT_DYNAMIC_CLASSES)]
     return sorted({CITYSCAPES_NAME_TO_ID[n] for n in names if n in CITYSCAPES_NAME_TO_ID})
 
 
-def _dilate(arr: np.ndarray, radius: int) -> np.ndarray:
-    """Grey-scale dilation with an elliptical `(2r+1) x (2r+1)` kernel (max filter)."""
+def dilate_mask(arr: np.ndarray, radius: int) -> np.ndarray:
+    """Grey-scale or binary dilation with an elliptical `(2r+1) x (2r+1)` kernel (max filter)."""
     if radius <= 0:
         return arr
     if cv2 is not None:
@@ -58,12 +57,48 @@ def _dilate(arr: np.ndarray, radius: int) -> np.ndarray:
     return out
 
 
+def erode_instance_map(instance_ids: np.ndarray, radius: int) -> np.ndarray:
+    """Erode all instance masks simultaneously in `O(1)`, zeroing boundary and inter-instance rims.
+
+    A pixel `(y, x)` belongs to the eroded interior core of instance `k > 0` iff every pixel in its
+    `(2r+1) x (2r+1)` elliptical neighborhood has label `k` (`min == max == k`), removing both
+    mask-to-background boundary bleed and touching-instance seams in a single pass.
+
+    Args:
+        instance_ids: `(H, W)` integer instance ID map (`0` = background, `1..K` = instances).
+        radius: Erosion radius `r` in pixels (`<= 0` returns a copy unchanged).
+
+    Returns:
+        `(H, W)` `int32` eroded core instance ID map.
+    """
+    inst = np.asarray(instance_ids, dtype=np.int32)
+    if radius <= 0 or inst.ndim != 2 or not np.any(inst > 0):
+        return inst.copy()
+    r = int(radius)
+    clipped = np.clip(inst, 0, 65535).astype(np.uint16)
+    if cv2 is not None:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+        imin = cv2.erode(clipped, kernel, iterations=1)
+        imax = cv2.dilate(clipped, kernel, iterations=1)
+    else:  # pragma: no cover - numpy fallback
+        h, w = clipped.shape
+        padded = np.pad(clipped, r, mode="edge")
+        imin = clipped.copy()
+        imax = clipped.copy()
+        for dy in range(2 * r + 1):
+            for dx in range(2 * r + 1):
+                sl = padded[dy : dy + h, dx : dx + w]
+                imin = np.minimum(imin, sl)
+                imax = np.maximum(imax, sl)
+    return np.where((imin == imax) & (clipped > 0), inst, 0).astype(np.int32)
+
+
 def build_mask(
     seg: np.ndarray,
     conf: np.ndarray,
     cfg: Mapping[str, Any],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build dynamic mask `M`, confidence map `C`, and dynamic probability `P_dyn` (FR-11, IR-4).
+    """Build dynamic mask `M`, confidence map `C`, and dynamic probability `P_dyn`.
 
     Args:
         seg: `(H, W)` uint8 Cityscapes trainId label map (`255` = unknown).
@@ -85,24 +120,17 @@ def build_mask(
     if labels.ndim != 2 or labels.shape != conf_arr.shape:
         raise ValueError(f"seg shape {labels.shape} and conf shape {conf_arr.shape} must be equal 2-D arrays")
 
-    sem = _semantic_cfg(cfg)
+    sem = get_semantic_cfg(cfg)
     radius = int(sem.get("dilation", 0) or 0)
 
     dyn_ids = dynamic_class_ids(cfg)
-    if labels.dtype == np.uint8:
-        lut = np.zeros(256, dtype=bool)
-        for cid in dyn_ids:
-            if 0 <= cid < 256:
-                lut[cid] = True
-        M = lut[labels]
-    else:
-        M = np.isin(labels, dyn_ids)
+    M = mask_for_class_ids(labels, dyn_ids)
     C = np.where(M, np.clip(conf_arr, 0.0, 1.0), 0.0).astype(np.float32)
 
     if radius > 0:
         # Dilate the confidence so boundary pixels inherit the owning instance's confidence
-        C = _dilate(C, radius).astype(np.float32)
-        M = _dilate(M.astype(np.uint8), radius).astype(bool)
+        C = dilate_mask(C, radius).astype(np.float32)
+        M = dilate_mask(M.astype(np.uint8), radius).astype(bool)
 
     P_dyn = C.copy()
     return M, C, P_dyn
@@ -112,7 +140,7 @@ def build_mask_from_result(
     result: SegmentationResult,
     cfg: Mapping[str, Any],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build `(M, C, P_dyn)` from a `SegmentationResult`, honoring the FR-13 skip flag.
+    """Build `(M, C, P_dyn)` from a `SegmentationResult`, honoring the skip guard flag.
 
     When `result.skipped` is True all three maps are zero so downstream modules behave exactly
     like the geometric-only baseline (`semantic_skipped=True`).
@@ -135,7 +163,7 @@ def build_mask_from_result(
 
 
 def mask_ratio(M: np.ndarray) -> float:
-    """Return the fraction of dynamic pixels `(#M==1) / (H*W)` (FR-26 `mask_ratio`)."""
+    """Return the fraction of dynamic pixels `(#M==1) / (H*W)`."""
     arr = np.asarray(M, dtype=bool)
     return float(arr.mean()) if arr.size else 0.0
 
@@ -173,7 +201,7 @@ def sample_at(
 
 
 def summarize_classes(seg: np.ndarray, class_names: Sequence[str] = DEFAULT_DYNAMIC_CLASSES) -> dict[str, float]:
-    """Return per-class pixel ratios for logging (NFR-7 per-class statistics).
+    """Return per-class pixel ratios for diagnostics logging.
 
     Args:
         seg: `(H, W)` Cityscapes trainId label map.
