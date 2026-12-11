@@ -224,13 +224,23 @@ def _prevent_windows_throttle() -> None:
         return
     try:
         kernel32 = ctypes.windll.kernel32
+        kernel32.SetThreadExecutionState.argtypes = [ctypes.c_ulong]
+        kernel32.SetThreadExecutionState.restype = ctypes.c_ulong
         # ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED
         kernel32.SetThreadExecutionState(0x80000000 | 0x00000001 | 0x00000040)
-        # Raise process priority to ABOVE_NORMAL_PRIORITY_CLASS (0x00008000) to avoid background EcoQoS
-        h_proc = kernel32.GetCurrentProcess()
-        kernel32.SetPriorityClass(h_proc, 0x00008000)
 
-        # Explicitly disable ProcessPowerThrottling (EcoQoS) on Windows 11
+        # Must use 64-bit pointer HANDLE (c_void_p) on win-amd64 so pseudo-handle -1 is not truncated!
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        kernel32.SetPriorityClass.restype = ctypes.c_int
+
+        h_proc = kernel32.GetCurrentProcess()
+        # Raise process priority to HIGH_PRIORITY_CLASS (0x80), fallback ABOVE_NORMAL (0x8000)
+        if not kernel32.SetPriorityClass(h_proc, 0x00000080):
+            kernel32.SetPriorityClass(h_proc, 0x00008000)
+
+        # Explicitly disable ProcessPowerThrottling (EcoQoS) on Windows 11 for both process and main thread
         class _PowerThrottlingState(ctypes.Structure):
             _fields_ = [
                 ("Version", ctypes.c_ulong),
@@ -238,6 +248,13 @@ def _prevent_windows_throttle() -> None:
                 ("StateMask", ctypes.c_ulong),
             ]
 
+        kernel32.SetProcessInformation.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+        ]
+        kernel32.SetProcessInformation.restype = ctypes.c_int
         state = _PowerThrottlingState(Version=1, ControlMask=1, StateMask=0)
         # ProcessPowerThrottling = 4
         kernel32.SetProcessInformation(h_proc, 4, ctypes.byref(state), ctypes.sizeof(state))

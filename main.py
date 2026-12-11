@@ -1,21 +1,12 @@
 #!/usr/bin/env python3
-"""
-Canonical entry for Semantic-Aware Robust Stereo Visual Odometry.
+"""Canonical CLI entry point for Instance-Aware Semantic Robust Stereo Visual Odometry.
 
-Implements docs/PROJECT_DEFINITION.md §4–§6 (FR-1..FR-31, IR-1).
+See `docs/PROJECT_DEFINITION.md §3.2–§3.4` for CLI, YAML config schema, and output contracts.
 
 Usage:
-    python main.py --config configs/baseline.yaml --seq data --out experiments/baseline
-    python main.py --config configs/hard_temporal.yaml --seq data/sequences/09 --out experiments/hard_temporal
-    python main.py --config configs/baseline.yaml --seq data --frames 0:200 --offline-masks data/masks
-
-Notes:
-    - Task 0 implementation: validates environment (FR-1..FR-3, DR-1..DR-7) and config
-      without requiring the full VO pipeline (stereo_vo/*, semantic/* are still scaffolds).
-    - When stereo_vo modules are 0 B scaffolds, the command exits with a clear
-      "pipeline pending" message instead of crashing — this satisfies Task 0 hygiene
-      while keeping the CLI contract stable for Task 3+.
-    - See docs/TASK.md §2 & §4 and docs/PROJECT_DEFINITION.md §5.3.
+    python main.py --config configs/baseline.yaml --seq data/sequences/09 --out experiments/m1_09
+    python main.py --config configs/motion_comp.yaml --seq data/sequences/09 --out experiments/m3_09
+    python main.py --config configs/motion_comp.yaml --seq data/sequences/09 --frames 0:200 --offline-masks data/masks
 
 Author: Nguyen Lam Tan
 """
@@ -33,24 +24,24 @@ import yaml  # PyYAML — see requirements.txt:6.0.3
 
 
 def parse_args(argv=None) -> argparse.Namespace:
-    """Parse CLI per docs/PROJECT_DEFINITION.md §5.3 (IR-1) and docs/TASK.md §4.2.
+    """Parse CLI arguments (`docs/PROJECT_DEFINITION.md §3.2`).
 
     Args:
         argv: Optional argv list for testing.
 
     Returns:
-        Parsed namespace with fields: config, seq, out, frames, offline_masks, no_compensation.
+        Parsed namespace with fields: config, seq, out, frames, offline_masks, no_compensation, seed, dry_run.
     """
     p = argparse.ArgumentParser(
         prog="main.py",
-        description="Semantic-Aware Robust Stereo Visual Odometry — canonical CLI entry.",
+        description="Instance-Aware Semantic Robust Stereo Visual Odometry — CLI entry.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument(
         "--config",
         type=Path,
         default=Path("configs/baseline.yaml"),
-        help="YAML config selecting M1/M2/M2b/M3 (REQUIREMENTS.md:FR-28)",
+        help="YAML config selecting pipeline mode (M1 / M2-mask / M2 / M2b / M3)",
     )
     p.add_argument(
         "--seq",
@@ -62,35 +53,35 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--out",
         type=Path,
         default=Path("experiments/run"),
-        help="Output dir for poses_pred.txt / metrics.json / per_frame.csv (IR-3)",
+        help="Output directory for poses_pred.txt, metrics.json, per_frame.csv, and run.log",
     )
     p.add_argument(
         "--frames",
         type=str,
         default=None,
-        help="Optional slice 0:200 or 0:1201 to limit frames (REQUIREMENTS.md:IR-1)",
+        help="Optional inclusive-exclusive frame slice, e.g. 0:200 or 0:1201",
     )
     p.add_argument(
         "--offline-masks",
         type=Path,
         default=None,
-        help="Path to precomputed masks data/masks (FR-12)",
+        help="Directory of precomputed `.npz` instance masks (e.g. data/masks)",
     )
     p.add_argument(
         "--no-compensation",
         action="store_true",
-        help="Disable motion compensation even if config enables (FR-17)",
+        help="Disable 6-DoF ICP motion compensation even when enabled in YAML",
     )
     p.add_argument(
         "--seed",
         type=int,
         default=None,
-        help="Optional RNG seed override for multi-seed reproducibility runs (NFR-1)",
+        help="Optional RNG seed override for deterministic multi-seed runs",
     )
     p.add_argument(
         "--dry-run",
         action="store_true",
-        help="Only validate config+data, do not run pipeline",
+        help="Only validate config and sequence layout; do not execute VO",
     )
     return p.parse_args(argv)
 
@@ -110,7 +101,7 @@ REQUIRED_CONFIG_SECTIONS: dict[str, tuple[str, ...]] = {
 
 
 def validate_config_schema(cfg: dict) -> list[str]:
-    """Validate YAML config dictionary against FR-29 schema.
+    """Validate YAML configuration dictionary against the pipeline schema (`PROJECT_DEFINITION.md §3.3`).
 
     Args:
         cfg: Parsed YAML dictionary.
@@ -136,17 +127,48 @@ def validate_config_schema(cfg: dict) -> list[str]:
     if align is not None and align not in ("none", "se3", "sim3"):
         errors.append(f"Invalid evaluation.align={align!r} (expected none|se3|sim3)")
 
+    sem_sec = cfg.get("semantic")
+    if isinstance(sem_sec, dict):
+        for bool_key in ("relative_motion", "depth_cov_enabled", "coherence_enabled", "log_odds_enabled"):
+            if bool_key in sem_sec and not isinstance(sem_sec[bool_key], bool):
+                errors.append(f"Invalid semantic.{bool_key}={sem_sec[bool_key]!r} (expected bool)")
+        if "relative_mode" in sem_sec and sem_sec["relative_mode"] is not None:
+            if str(sem_sec["relative_mode"]).lower().strip() not in ("shift", "gated", "chi2", "mad"):
+                errors.append(
+                    f"Invalid semantic.relative_mode={sem_sec['relative_mode']!r} (expected shift|gated|chi2|mad)"
+                )
+        for float_key in ("tau_delta", "e_base_cap", "chi2_thresh", "min_sigma_px", "disparity_sigma_px", "depth_far_m"):
+            if float_key in sem_sec and sem_sec[float_key] is not None:
+                try:
+                    if float(sem_sec[float_key]) < 0.0:
+                        errors.append(f"Invalid semantic.{float_key}={sem_sec[float_key]!r} (expected >= 0)")
+                except (TypeError, ValueError):
+                    errors.append(f"Invalid semantic.{float_key}={sem_sec[float_key]!r} (expected float >= 0)")
+        if "min_static_anchors" in sem_sec and sem_sec["min_static_anchors"] is not None:
+            if isinstance(sem_sec["min_static_anchors"], bool) or not isinstance(sem_sec["min_static_anchors"], int) or sem_sec["min_static_anchors"] < 1:
+                errors.append(f"Invalid semantic.min_static_anchors={sem_sec['min_static_anchors']!r} (expected int >= 1)")
+        for int_key in ("vote_erosion", "moving_dilation"):
+            if int_key in sem_sec and sem_sec[int_key] is not None:
+                if isinstance(sem_sec[int_key], bool) or not isinstance(sem_sec[int_key], int) or sem_sec[int_key] < 0:
+                    errors.append(f"Invalid semantic.{int_key}={sem_sec[int_key]!r} (expected int >= 0)")
+
+    mc_sec = cfg.get("motion_comp")
+    if isinstance(mc_sec, dict):
+        for bool_key in ("decouple_icp_gate", "prefer_core_icp"):
+            if bool_key in mc_sec and not isinstance(mc_sec[bool_key], bool):
+                errors.append(f"Invalid motion_comp.{bool_key}={mc_sec[bool_key]!r} (expected bool)")
+
     return errors
 
 
 def load_config(path: Path) -> dict:
-    """Load YAML config with graceful handling for missing file (Task 0) and FR-29 schema validation.
+    """Load YAML config, attach SHA-256 provenance digest, and run schema validation.
 
     Args:
-        path: Path to YAML.
+        path: Path to YAML configuration file.
 
     Returns:
-        Dict (empty if file missing, plus _missing and _schema_errors flags).
+        Parsed dict with `_missing`, `_path`, `_sha256`, and `_schema_errors` metadata.
     """
     if not path.exists():
         return {"_missing": True, "_path": str(path)}
@@ -155,7 +177,7 @@ def load_config(path: Path) -> dict:
             data = yaml.safe_load(f) or {}
             data["_missing"] = False
             data["_path"] = str(path)
-            # hash for reproducibility (PROJECT_DEFINITION.md §5.3 IR-3)
+            # Short config digest logged into metrics.json for run provenance
             data["_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
             data["_schema_errors"] = validate_config_schema(data)
             return data
@@ -189,7 +211,7 @@ def _parse_frames(frames: str | None, total: int) -> Tuple[int, int]:
 
 
 def validate_sequence(seq: Path) -> dict:
-    """Validate KITTI sequence layout per REQUIREMENTS.md:DR-1..DR-7.
+    """Validate KITTI stereo sequence directory structure and calibration files (`PROJECT_DEFINITION.md §3.1`).
 
     Supports both layouts observed in this repo:
       - legacy single-seq: data/image_0/*.png + data/calib.txt + data/poses.txt (1201)
@@ -259,18 +281,17 @@ def validate_sequence(seq: Path) -> dict:
             info["calib_exists"] = True
             try:
                 txt = calib.read_text(encoding="utf-8")
-                # sanity for f and B per REQUIREMENTS.md:DR-3
+                # Verify rectified stereo projection matrices P0 and P1 are present
                 if "P0:" in txt and "P1:" in txt:
-                    # quick parse P0[0,0] as f
                     info["calib_has_P0_P1"] = True
                 else:
                     info["warnings"].append(f"calib.txt missing P0/P1 at {calib}")
             except Exception as e:
                 info["warnings"].append(f"Could not read {calib}: {e}")
         else:
-            info["warnings"].append(f"calib.txt not found at {calib} (will be required for Task 3)")
+            info["warnings"].append(f"calib.txt not found at {calib}")
 
-    # Overall count consistency (EVALUATION_PLAN.md:273)
+    # Stereo left/right frame count parity check
     c0 = info.get("image_0_count")
     c1 = info.get("image_1_count")
     if isinstance(c0, int) and isinstance(c1, int) and c0 != c1:
@@ -280,7 +301,7 @@ def validate_sequence(seq: Path) -> dict:
 
 
 def check_imports() -> dict:
-    """Smoke import for NFR-3 (modularity).
+    """Verify core package modularity via smoke imports.
 
     Returns:
         Dict of module -> status.
@@ -332,7 +353,7 @@ def main(argv=None) -> int:
             return 2
         print(f"[OK] Config loaded & validated: {cfg['_path']}  sha256:{cfg.get('_sha256','?')}  method={cfg.get('method','?')}")
 
-    # 2) Data validation (FR-1..FR-3)
+    # 2) Sequence & calibration validation
     info = validate_sequence(args.seq)
     print(f"[INFO] Sequence layout: {info.get('layout')}")
     for k in ("image_0_count", "image_1_count", "calib", "calib_exists", "calib_has_P0_P1"):
@@ -351,24 +372,24 @@ def main(argv=None) -> int:
             print(f"[ERROR] {ex}", file=sys.stderr)
             return 2
 
-    # 3) Offline masks check (FR-12)
+    # 3) Offline mask cache check
     if args.offline_masks:
         om = args.offline_masks
         if not om.exists():
-            print(f"[WARN] --offline-masks path not found: {om} (will be required for FR-12 offline mode)")
+            print(f"[WARN] --offline-masks path not found: {om}")
         else:
             cnt = len(list(om.glob("*.png"))) if om.is_dir() else 1
             print(f"[OK] Offline masks at {om}: {cnt} files")
 
-    # 4) Import smoke (NFR-3)
+    # 4) Module import verification
     imports = check_imports()
     for mod, status in imports.items():
         tag = "[OK]" if status == "ok" else "[WARN]"
         print(f"{tag} import {mod}: {status}")
     if any(v != "ok" for v in imports.values()):
-        print("[WARN] One or more modules failed to import — check __init__.py scaffolds (Task 0 allows empty scaffolds)")
+        print("[WARN] One or more packages failed to import — inspect module initialization.")
 
-    # 5) Task 0 stub / dry-run check
+    # 5) Dry-run early exit
     scaffold_markers = [
         Path("stereo_vo/feature_extraction.py"),
         Path("stereo_vo/pose_estimation.py"),
@@ -392,7 +413,7 @@ def main(argv=None) -> int:
     if args.seed is not None:
         cfg["seed"] = int(args.seed)
 
-    # 6) Execute End-to-End Stereo VO Pipeline (Phase 2.5.1, FR-19, IR-3)
+    # 6) Execute End-to-End Stereo VO Pipeline
     from stereo_vo.dataset import KittiStereoSequence
     from stereo_vo.pipeline import StereoVOPipeline
 

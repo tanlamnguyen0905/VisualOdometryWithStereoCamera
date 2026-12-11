@@ -1,10 +1,8 @@
-"""Interactive Streamlit Demo Dashboard for Stereo Visual Odometry (Phase 2.5 Baseline).
+"""Interactive Streamlit dashboard for Instance-Aware Semantic Stereo Visual Odometry.
 
-Implements Phase 2.5.3 (docs/TASK.md §2 & §4.2):
-- Select KITTI Odometry sequence (`data/sequences/00..21`) and frame slice.
-- Execute Geometric Stereo VO Baseline (`M1 — configs/baseline.yaml`).
-- Real-time streaming camera view with color-coded keypoints (Inliers vs. RANSAC Outliers),
-  interactive 2D/3D trajectory plots, live ATE/RPE/Hessian telemetry, and multi-run benchmark comparison.
+Supports live playback across all five pipeline presets (`M1`, `M2-mask`, `M2`, `M2b`, `M3`),
+per-instance/motion mask overlays, interactive 2-D/3-D trajectory maps, real-time ATE/RPE/Hessian
+telemetry, and multi-run benchmark comparison (`docs/PROJECT_DEFINITION.md §2–§5`).
 
 Launch:
     streamlit run app.py
@@ -37,23 +35,23 @@ from stereo_vo.pipeline import StereoVOPipeline
 PIPELINE_PRESETS: dict[str, tuple[str, str]] = {
     "M1 — Stereo VO Baseline (Geometric)": (
         "configs/baseline.yaml",
-        "Geometric Stereo VO Baseline: ORB/SuperPoint + Protected RANSAC + Huber BA (Phase 2.5).",
+        "Geometric Stereo VO Baseline: ORB + PnP RANSAC + Motion-Only Huber BA.",
     ),
     "M2-mask — Blind Dynamic Mask (DS-SLAM / DynaSLAM Replay)": (
         "configs/mask_only.yaml",
-        "Blind deletion of all M(x,y)==1 dynamic pixels (cars, pedestrians) regardless of motion state (FR-15).",
+        "Blind deletion of all M(x,y)==1 dynamic pixels (cars, pedestrians) regardless of motion state.",
     ),
-    "M2 — Selective Temporal Hard Filter (Keeps Parked Cars)": (
+    "M2 — Selective Temporal Hard Filter (Unified Chi²-2 + Log-Odds)": (
         "configs/hard_temporal.yaml",
-        "3-frame temporal consistency check (t-2..t): rejects moving vehicles while keeping 100% of parked cars (FR-14, FR-15).",
+        "Threshold-free Chi²-2 (95%) + Stereo Ray Covariance + Core/Halo Morphology + Log-Odds (keeps parked cars).",
     ),
     "M2b — Adaptive Soft-Weighting in BA (Diagonal W)": (
         "configs/soft_weight.yaml",
-        "Preserves feature count with continuous semantic-confidence weights W in Hybrid BA (FR-5, FR-14, FR-16).",
+        "Preserves feature count with continuous semantic-confidence weights W in Motion-Only Hybrid BA.",
     ),
-    "M3 — Full Hybrid (Soft + ICP Motion Comp + Depth Prior)": (
+    "M3 — Full Hybrid (Soft-W + Decoupled 6-DoF ICP + Depth Prior)": (
         "configs/motion_comp.yaml",
-        "Per-object 6-DoF ICP motion compensation + object-size depth prior + soft-weighted Hybrid BA (FR-17, FR-18, FR-21).",
+        "Dual-gate 6-DoF ICP motion compensation + object-size depth prior + soft-weighted Motion-Only Hybrid BA.",
     ),
 }
 
@@ -204,18 +202,19 @@ def main() -> None:
             sem_conf_thresh = float(base_cfg.get("semantic", {}).get("threshold", 0.5))
             sem_dilation = int(base_cfg.get("semantic", {}).get("dilation", 1))
             sem_tau_motion = float(base_cfg.get("semantic", {}).get("tau_motion", 2.5))
+            use_chi2_unified = bool(base_cfg.get("semantic", {}).get("relative_motion", False))
             soft_weight_alpha = float(base_cfg.get("soft_weight", {}).get("alpha", 0.8))
             icp_iters = int(base_cfg.get("motion_comp", {}).get("icp_iters", 15))
             depth_prior_lambda = float(base_cfg.get("depth_prior", {}).get("lambda", 0.0))
             saliency_toggle = bool(base_cfg.get("saliency", {}).get("enabled", False))
             if sem_mode_active:
                 st.divider()
-                st.markdown("**Tham số Semantic & Temporal Filter (Phase 3–4)**")
+                st.markdown("**Tham số Semantic & Temporal Filter**")
                 sem_conf_thresh = st.slider(
                     "Ngưỡng Confidence (YOLOv8s-Seg)",
                     min_value=0.1,
                     max_value=0.9,
-                    value=float(base_cfg.get("semantic", {}).get("threshold", 0.35)),
+                    value=float(base_cfg.get("semantic", {}).get("threshold", 0.5)),
                     step=0.05,
                 )
                 sem_dilation = st.slider(
@@ -227,16 +226,21 @@ def main() -> None:
                 )
                 base_sem_mode = str(base_cfg.get("semantic", {}).get("mode", ""))
                 if base_sem_mode in ("hard_temporal", "soft_weight", "motion_comp"):
-                    sem_tau_motion = st.slider(
-                        "Ngưỡng 3-frame Residual τ_motion (px)",
-                        min_value=0.5,
-                        max_value=8.0,
-                        value=float(base_cfg.get("semantic", {}).get("tau_motion", 2.5)),
-                        step=0.5,
+                    use_chi2_unified = st.checkbox(
+                        "Kiểm định thống kê Chi²-2 không ngưỡng tĩnh (Gói 1 + Gói 2)",
+                        value=bool(base_cfg.get("semantic", {}).get("relative_motion", True)),
                     )
+                    if not use_chi2_unified:
+                        sem_tau_motion = st.slider(
+                            "Ngưỡng 3-frame Residual cố định τ_motion (px)",
+                            min_value=0.5,
+                            max_value=8.0,
+                            value=float(base_cfg.get("semantic", {}).get("tau_motion", 2.5)),
+                            step=0.5,
+                        )
                 if base_sem_mode in ("soft_weight", "motion_comp"):
                     soft_weight_alpha = st.slider(
-                        "Hệ số Soft-Weighting α (`FR-16`)",
+                        "Hệ số Soft-Weighting α",
                         min_value=0.0,
                         max_value=1.0,
                         value=float(base_cfg.get("soft_weight", {}).get("alpha", 0.8)),
@@ -244,21 +248,21 @@ def main() -> None:
                     )
                 if base_sem_mode == "motion_comp":
                     icp_iters = st.slider(
-                        "Số vòng lặp 6-DoF ICP (`FR-17`)",
+                        "Số vòng lặp 6-DoF ICP",
                         min_value=5,
                         max_value=30,
                         value=int(base_cfg.get("motion_comp", {}).get("icp_iters", 15)),
                         step=5,
                     )
                     depth_prior_lambda = st.slider(
-                        "Trọng số Depth Prior λ (`FR-18`)",
+                        "Trọng số Depth Prior λ",
                         min_value=0.0,
                         max_value=1.0,
                         value=float(base_cfg.get("depth_prior", {}).get("lambda", 0.1)),
                         step=0.05,
                     )
                 saliency_toggle = st.checkbox(
-                    "Bật Semantic Saliency Sampling (`FR-5`)",
+                    "Bật Semantic Saliency Sampling",
                     value=bool(base_cfg.get("saliency", {}).get("enabled", False)),
                 )
 
@@ -365,6 +369,13 @@ def main() -> None:
             if sem_mode_active:
                 cfg_run.setdefault("semantic", {})["threshold"] = float(sem_conf_thresh)
                 cfg_run["semantic"]["dilation"] = int(sem_dilation)
+                cfg_run["semantic"]["relative_motion"] = bool(use_chi2_unified)
+                if not use_chi2_unified:
+                    cfg_run["semantic"]["coherence_enabled"] = False
+                    cfg_run["semantic"]["log_odds_enabled"] = False
+                    cfg_run["semantic"]["vote_erosion"] = 0
+                    cfg_run["semantic"]["moving_dilation"] = 0
+                    cfg_run.setdefault("motion_comp", {})["decouple_icp_gate"] = False
                 cfg_run["semantic"]["tau_motion"] = float(sem_tau_motion)
                 cfg_run.setdefault("soft_weight", {})["alpha"] = float(soft_weight_alpha)
                 cfg_run.setdefault("motion_comp", {})["icp_iters"] = int(icp_iters)
