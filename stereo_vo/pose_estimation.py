@@ -1,28 +1,28 @@
 """Pose estimation with Protected 5-Point / PnP RANSAC Init and Hybrid Bundle Adjustment.
 
 Implements:
-    - FR-9: Pose estimation initialized on protected static set {Road, Building, Pole}
-    - FR-20: Mandatory geometric verification (RANSAC + robust Huber/Tukey loss)
-    - FR-21: Hybrid Bundle Adjustment objective E:
+    -  Pose estimation initialized on protected static set {Road, Building, Pole}
+    -  Mandatory geometric verification (RANSAC + robust Huber/Tukey loss)
+    -  Hybrid Bundle Adjustment objective E:
           E = sum_{i in static} rho(||e_reproj(i)||^2)
             + sum_{j in comp}   w_sem(j) * rho(||e_reproj(j)||^2)
             + lambda * sum_{k}  ||Depth(k) - D_sem(k)||^2
 
-Note on Jacobian with object velocity (NFR-5):
+Note on Jacobian with object velocity:
     When estimating camera pose theta = (rvec, tvec) in R^6, the 2x6 reprojection Jacobian is
     J_cam = d pi(R(rvec) X + tvec) / d (rvec, tvec). If an object velocity v_obj = (omega_obj, u_obj)
-    is jointly refined over frame interval dt (FR-17, PROJECT_DEFINITION.md §4.4), the warped 3D
+    is jointly refined over frame interval dt , the warped 3D
     point is X_comp(v_obj) = exp(-[v_obj] dt) X_dyn, and the extended Jacobian block is:
         de_reproj / dv_obj = - (d pi / d X_cam) @ R_cam @ d(T_obj^-1 X_dyn) / dv_obj.
     By default, `motion_compensation.py` estimates `T_obj` via 3D-3D ICP first and passes the warped
     pseudo-static points `X_comp = T_obj^-1 * X_dyn` into `estimate()`, keeping the pose BA 6-DoF
-    and real-time (`THEORY_NOTE.md §2.4`).
+    and real-time 
 
-Spec reference: docs/PROJECT_DEFINITION.md §4.1, §4.4 & §5.1
 """
 
 from __future__ import annotations
 
+import time
 from typing import Any, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -194,9 +194,9 @@ def refine_hybrid_ba(
     depth_lambda: float = 0.0,
     f_scale: float = 1.0,
 ) -> Tuple[np.ndarray, np.ndarray, dict[str, float]]:
-    """Minimize the Hybrid Bundle Adjustment objective `E` via Levenberg-Marquardt (`FR-21`).
+    """Minimize the 2-view Motion-Only (Pose-Only) Hybrid BA objective `E` via Levenberg-Marquardt.
 
-    Objective (`PROJECT_DEFINITION.md §4.4`):
+    Refines the 6-DoF relative camera pose `(rvec, tvec)` against fixed reference 3D landmarks:
         `E = sum_{i in static} w_i * rho_Huber(||e_reproj(i)||^2)
            + sum_{j in comp}   w_sem(j) * rho_Huber(||e_reproj(j)||^2)
            + lambda * sum_{k}  ||Depth(k) - D_semantic(k)||^2`
@@ -207,13 +207,13 @@ def refine_hybrid_ba(
         K: `(3, 3)` intrinsic matrix.
         rvec_init: `(3,)` initial rotation vector from RANSAC.
         tvec_init: `(3,)` initial translation vector from RANSAC.
-        weights_static: Optional `(N_s,)` soft weights `w_i in (0, 1]` (`FR-16`).
-        pts3d_comp: Optional `(N_c, 3)` ICP-warped pseudo-static 3D points `X_comp = T_obj^-1 X_dyn` (`FR-17`).
-        pts2d_comp: Optional `(N_c, 2)` 2D observations for compensated points (`FR-17`).
-        weights_comp: Optional `(N_c,)` semantic confidence weights `w_sem(j)` (`FR-17`).
-        depths_pred: Optional `(N_d,)` current landmark depths `Z` for depth-prior term (`FR-18`).
-        depths_semantic: Optional `(N_d,)` semantic bbox depth priors `D_sem` (`FR-18`).
-        depth_lambda: Regularization weight `lambda >= 0` (`FR-18`).
+        weights_static: Optional `(N_s,)` soft weights `w_i in (0, 1]`.
+        pts3d_comp: Optional `(N_c, 3)` ICP-warped pseudo-static 3D points `X_comp = T_obj^-1 X_dyn`.
+        pts2d_comp: Optional `(N_c, 2)` 2D observations for compensated points.
+        weights_comp: Optional `(N_c,)` semantic confidence weights `w_sem(j)`.
+        depths_pred: Optional `(N_d,)` current landmark depths `Z` for depth-prior term.
+        depths_semantic: Optional `(N_d,)` semantic bbox depth priors `D_sem`.
+        depth_lambda: Regularization weight `lambda >= 0`.
         f_scale: Huber loss inlier scale in pixels (`default = 1.0`).
 
     Returns:
@@ -377,9 +377,9 @@ def estimate(
     return_details: bool = False,
     refine_ba: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray] | Tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
-    """Estimate relative camera pose `(R, t)` via Protected RANSAC Init + Hybrid BA (`FR-9, FR-20, FR-21`).
+    """Estimate relative camera pose `(R, t)` via Protected RANSAC Init + Hybrid BA.
 
-    Contract (`PROJECT_DEFINITION.md §5.3 IR-4`):
+    Contract:
         `pose_estimation.estimate(pts3d, pts2d, K, W, cfg) -> (R, t, inliers)`
 
     Note on convention:
@@ -394,11 +394,11 @@ def estimate(
         W: Optional `(N,)` diagonal soft weights `w_i in [0, 1]` (or `(N, N)` diagonal matrix).
         cfg: Full YAML configuration dict or `ransac` sub-dict.
         semantic_labels: Optional `(N,)` per-correspondence class IDs (Cityscapes `0..18`) or class names
-            used for Protected 5-point/PnP RANSAC initialization on `{road, building, pole}` (`FR-9`).
-        compensated_pts3d: Optional `(N_c, 3)` ICP-warped dynamic 3D points (`FR-17`).
-        compensated_pts2d: Optional `(N_c, 2)` 2D observations for compensated points (`FR-17`).
-        compensated_weights: Optional `(N_c,)` soft weights for compensated points (`FR-17`).
-        depths_semantic: Optional `(N,)` semantic bbox depth priors `D_sem` (`FR-18`).
+            used for Protected 5-point/PnP RANSAC initialization on `{road, building, pole}`.
+        compensated_pts3d: Optional `(N_c, 3)` ICP-warped dynamic 3D points.
+        compensated_pts2d: Optional `(N_c, 2)` 2D observations for compensated points.
+        compensated_weights: Optional `(N_c,)` soft weights for compensated points.
+        depths_semantic: Optional `(N,)` semantic bbox depth priors `D_sem`.
         return_details: If True, return a 4th dict containing `pose_4x4`, `hessian_cond`, `hessian_rank`,
             `protected_init_used`, and `reproj_errors`.
 
@@ -444,8 +444,12 @@ def estimate(
         else:
             weights_1d = w_arr.reshape(-1)
 
-    # FR-9: Protected RANSAC initialization on {Road, Building, Pole}
-    # Require >= 12 protected points (>= 8 inliers) to avoid coplanar road PnP degeneracy.
+    # Optional Protected RANSAC initialization on explicit background classes {Road, Building, Pole}.
+    # Note: With COCO instance-segmentation weights (`yolov8s-seg.pt`), background pixels carry
+    # `IGNORE_LABEL = 255`, so Stage-1 background protection is enforced upstream via complement
+    # dynamic-mask gating (`~M`, `static_cand = ~on_dyn_kpts` in `pipeline.py`), and this class-subset
+    # pass activates only when dense semantic/panoptic Cityscapes labels (`0, 2, 5`) are provided.
+    t_ransac_start = time.perf_counter()
     protected_init_used = False
     prot_mask = np.zeros(n, dtype=bool)
     r_prot_cand: Optional[np.ndarray] = None
@@ -483,7 +487,7 @@ def estimate(
                     inl_prot_all = cand_inliers
                     n_prot_support = int(np.sum(cand_inliers & prot_mask))
 
-    # Full global EPNP RANSAC across all candidate correspondences (FR-20: never replace RANSAC)
+    # Full global EPNP RANSAC across all candidate correspondences (never replace RANSAC)
     ok_epnp, r_epnp, t_epnp, inl_epnp = _solve_pnp_ransac(
         pts3d=p3d,
         pts2d=p2d,
@@ -517,6 +521,8 @@ def estimate(
             inlier_mask = inl_prot_all
             protected_init_used = True
 
+    t_ransac_ms = (time.perf_counter() - t_ransac_start) * 1000.0
+
     if not ok or int(np.sum(inlier_mask)) < 4:
         R_id = np.eye(3, dtype=np.float64)
         t_zero = np.zeros(3, dtype=np.float64)
@@ -526,11 +532,13 @@ def estimate(
             "hessian_cond": float("inf"),
             "hessian_rank": 0,
             "protected_init_used": protected_init_used,
+            "t_ransac_ms": t_ransac_ms,
+            "t_ba_ms": 0.0,
             "success": False,
         }
         return (R_id, t_zero, inliers_empty, details) if return_details else (R_id, t_zero, inliers_empty)
 
-    # FR-21: Hybrid Bundle Adjustment refinement on RANSAC inliers (+ optional compensated objects & depth prior)
+    # Motion-only (pose-only) Hybrid BA refinement on RANSAC inliers (+ optional compensated objects & depth prior)
     w_inliers = weights_1d[inlier_mask] if weights_1d is not None else None
     d_sem_inliers = depths_semantic[inlier_mask] if depths_semantic is not None and len(depths_semantic) == n else None
     depth_lambda = float(depth_cfg.get("lambda", 0.0)) if bool(depth_cfg.get("enabled", False)) else 0.0
@@ -541,6 +549,7 @@ def estimate(
     c_w = compensated_weights if comp_enabled else None
 
     if refine_ba:
+        t_ba_start = time.perf_counter()
         rvec_opt, tvec_opt, ba_diag = refine_hybrid_ba(
             pts3d_static=p3d[inlier_mask],
             pts2d_static=p2d[inlier_mask],
@@ -555,10 +564,12 @@ def estimate(
             depths_semantic=d_sem_inliers,
             depth_lambda=depth_lambda,
         )
+        t_ba_ms = (time.perf_counter() - t_ba_start) * 1000.0
     else:
         rvec_opt = rvec
         tvec_opt = tvec
         ba_diag = {"hessian_cond": 1.0, "hessian_rank": 6, "final_cost": 0.0}
+        t_ba_ms = 0.0
 
     # Recompute final inliers after Hybrid BA refinement
     proj_all = project_points(p3d, rvec_opt, tvec_opt, K)
@@ -585,6 +596,8 @@ def estimate(
             "final_cost": ba_diag["final_cost"],
             "protected_init_used": protected_init_used,
             "reproj_errors": reproj_errors,
+            "t_ransac_ms": t_ransac_ms,
+            "t_ba_ms": t_ba_ms,
             "success": True,
         }
         return R_opt, t_opt, final_inliers, details
