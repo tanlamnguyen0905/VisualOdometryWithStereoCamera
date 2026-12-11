@@ -1,20 +1,17 @@
-"""Per-object 6-DoF ICP Motion Compensation for Dynamic Stereo VO (`M3`, `FR-17`).
-
-Implements Direction #3 (`docs/PROJECT_DEFINITION.md §4.3-3`, `§4.4`, `§5.1 FR-17`, `§5.3 IR-4`):
-    `motion_compensation.estimate(pts3d_clusters_prev, pts3d_clusters_curr, cfg) -> {obj_id: T_obj}`
+"""Per-object 6-DoF ICP Motion Compensation for Dynamic Stereo VO.
 
 Core idea:
     Instead of discarding 30–50% of features on moving rigid vehicles (`Car / Truck / Bus`),
     estimate each moving object's per-frame rigid transformation `T_obj in SE(3)` via 6-DoF
     point-to-point ICP (Kabsch SVD + `scipy.spatial.cKDTree`), then warp its 3D landmarks into
-    pseudo-static constraints for Hybrid Bundle Adjustment (`FR-21`):
+    pseudo-static constraints for Hybrid Bundle Adjustment:
         - Forward pseudo-static warp (`t-1` landmarks -> BA frame): `X_comp = T_obj * X_{t-1}`
           so that `pi(T_{t<-t-1} * X_comp) ≈ x_t`.
         - Inverse warp (`t` dynamic cloud -> `t-1` static frame): `X_unwarped = T_obj^-1 * X_dyn`.
     Non-rigid classes (`person`, `rider`, `bicycle`, `motorcycle`) are NEVER warped; they remain
     down-weighted via `soft_weighting.py` (`w ≈ 0.5`).
 
-Object-velocity Jacobian block `de/dv_obj` (`NFR-5`, `PROJECT_DEFINITION.md §4.4`):
+Object-velocity Jacobian block `de/dv_obj`:
     For a rigid moving object with body twist `v_obj = [v_x, v_y, v_z, w_x, w_y, w_z]^T in R^6`
     over frame interval `dt`, a 3D point `P = (X, Y, Z)^T` in camera coordinates moves as:
         `dP / dv_obj = dt * [ I_3,  -[P]_x ]`   (3 x 6)
@@ -47,7 +44,7 @@ def _motion_comp_cfg(cfg: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def get_rigid_class_ids(cfg: Mapping[str, Any]) -> set[int]:
-    """Return Cityscapes trainIds allowed for rigid 6-DoF ICP motion compensation (`FR-17`)."""
+    """Return Cityscapes trainIds allowed for rigid 6-DoF ICP motion compensation."""
     mc = _motion_comp_cfg(cfg)
     raw = mc.get("rigid_classes", DEFAULT_RIGID_CLASSES)
     ids: set[int] = set()
@@ -105,7 +102,7 @@ def icp_rigid_se3(
     trim_ratio: float = 0.85,
     init_matched: bool = False,
 ) -> tuple[np.ndarray, float, bool]:
-    """Estimate rigid 6-DoF transform `T in SE(3)` aligning `src_pts -> dst_pts` via ICP (`FR-17`).
+    """Estimate rigid 6-DoF transform `T in SE(3)` aligning `src_pts -> dst_pts` via ICP.
 
     Args:
         src_pts: `(M, 3)` float64 source 3D points (object cluster at `t-1`).
@@ -182,10 +179,7 @@ def estimate(
     cfg: Mapping[str, Any],
     init_matched: bool = False,
 ) -> dict[int, np.ndarray]:
-    """Estimate per-instance 6-DoF rigid transforms `T_obj in SE(3)` via ICP (`FR-17, IR-4`).
-
-    Contract (`PROJECT_DEFINITION.md §5.3 IR-4`):
-        `motion_compensation.estimate(pts3d_clusters_prev, pts3d_clusters_curr, cfg) -> {obj_id: T_obj}`
+    """Estimate per-instance 6-DoF rigid transforms `T_obj in SE(3)` via ICP.
 
     Args:
         pts3d_clusters_prev: Dict mapping `obj_id -> (M, 3)` 3D points at frame `t-1`.
@@ -209,6 +203,9 @@ def estimate(
     max_corr_dist = float(mc.get("max_corr_dist", 2.5))
     max_trans = float(mc.get("max_obj_translation_m", 4.0))
     max_rot_deg = float(mc.get("max_obj_rotation_deg", 35.0))
+    decouple_gate = bool(mc.get("decouple_icp_gate", False))
+    max_icp_rmse = float(mc.get("max_icp_rmse_m", 0.55 if decouple_gate else float("inf")))
+    min_trans = float(mc.get("min_obj_translation_m", 0.08 if decouple_gate else 0.0))
 
     transforms: dict[int, np.ndarray] = {}
     for obj_id, prev_pts in pts3d_clusters_prev.items():
@@ -226,13 +223,13 @@ def estimate(
             max_corr_dist=max_corr_dist,
             init_matched=init_matched,
         )
-        if not ok or not np.isfinite(mean_err):
+        if not ok or not np.isfinite(mean_err) or mean_err > max_icp_rmse:
             continue
 
-        # Physical plausibility gate (reject diverged ICP on tiny/occluded patches)
+        # Physical plausibility gate (reject diverged ICP or sub-noise static jitter)
         trans_norm = float(np.linalg.norm(T_obj[:3, 3]))
         rot_deg = _rotation_angle_deg(T_obj[:3, :3])
-        if trans_norm <= max_trans and rot_deg <= max_rot_deg:
+        if min_trans <= trans_norm <= max_trans and rot_deg <= max_rot_deg:
             transforms[int(obj_id)] = T_obj
 
     return transforms
@@ -258,7 +255,7 @@ def warp_to_pseudo_static(pts3d_prev: np.ndarray, T_obj: np.ndarray) -> np.ndarr
 
 
 def unwarp_points(pts3d_dyn: np.ndarray, T_obj: np.ndarray) -> np.ndarray:
-    """Apply inverse rigid object warp `X_comp = T_obj^-1 @ X_dyn` (`FR-17`).
+    """Apply inverse rigid object warp `X_comp = T_obj^-1 @ X_dyn`.
 
     Args:
         pts3d_dyn: `(M, 3)` float64 moved 3D points.
@@ -277,7 +274,7 @@ def object_velocity_jacobian(
     K: np.ndarray,
     dt: float = 0.1,
 ) -> np.ndarray:
-    """Compute analytic reprojection Jacobian block `de/dv_obj` (`2N x 6`) for rigid object velocity (`NFR-5`).
+    """Compute analytic reprojection Jacobian block `de/dv_obj` (`2N x 6`) for rigid object velocity.
 
     For each 3D point `P = (X, Y, Z)^T` in camera coordinates and twist `v_obj = [v, w]^T in R^6`:
         `de/dv_obj = (dpi/dP) @ (dt * [I_3, -[P]_x])`
@@ -337,20 +334,22 @@ def compensate_rigid_objects(
     T_rel_init: np.ndarray,
     cfg: Mapping[str, Any],
     base_weights: Optional[np.ndarray] = None,
+    icp_eligible: Optional[np.ndarray] = None,
+    core_mask_kpts: Optional[np.ndarray] = None,
 ) -> dict[str, Any]:
-    """Build per-instance ICP-compensated pseudo-static constraints for Hybrid BA (`FR-17, FR-21`).
+    """Build per-instance ICP-compensated pseudo-static constraints for Hybrid BA.
 
     Args:
         m_pts3d_prev: `(N, 3)` matched 3D landmarks in frame `t-1` camera coordinates.
         m_pts2d_curr: `(N, 2)` matched 2D observations in frame `t`.
         m_pts3d_curr_valid: `(N, 3)` current-frame stereo 3D coordinates (valid where `m_has_curr_3d`).
         m_has_curr_3d: `(N,)` bool mask indicating correspondences with valid stereo 3D in frame `t`.
-        is_moving: `(N,)` bool moving flags from 3-frame temporal filter (`FR-14`).
+        is_moving: `(N,)` bool moving flags from 3-frame temporal filter.
         instance_ids_kpts: `(N,)` int32 instance IDs sampled at `m_pts2d_curr` (`0` = background).
         class_ids_kpts: `(N,)` int32 Cityscapes trainIds sampled at `m_pts2d_curr`.
         T_rel_init: `(4, 4)` initial camera pose `T_{t-1 -> t}` from static anchors (`X_{t-1} = T_rel_init @ X_t`).
         cfg: Full YAML configuration dict.
-        base_weights: Optional `(N,)` soft weights (`FR-16`); compensated points use `w_sem`.
+        base_weights: Optional `(N,)` soft weights; compensated points use `w_sem`.
 
     Returns:
         Dictionary containing:
@@ -374,8 +373,16 @@ def compensate_rigid_objects(
 
     rigid_ids = get_rigid_class_ids(cfg)
     min_pts = int(mc.get("min_cluster_points", 4))
+    decouple_gate = bool(mc.get("decouple_icp_gate", False))
+    max_icp_depth = float(mc.get("max_icp_depth_m", 28.0 if decouple_gate else float("inf")))
+    prefer_core_icp = bool(mc.get("prefer_core_icp", decouple_gate))
+
     is_rigid = np.isin(class_ids_kpts, list(rigid_ids))
-    cand = is_moving & is_rigid & (instance_ids_kpts > 0)
+    if decouple_gate and icp_eligible is not None and len(icp_eligible) == n:
+        active_mov = np.asarray(icp_eligible, dtype=bool)
+    else:
+        active_mov = np.asarray(is_moving, dtype=bool)
+    cand = active_mov & is_rigid & (instance_ids_kpts > 0)
     if not np.any(cand):
         return empty_out
 
@@ -388,8 +395,15 @@ def compensate_rigid_objects(
         inst_pair = cand & m_has_curr_3d & (instance_ids_kpts == uid)
         if int(np.sum(inst_pair)) < min_pts:
             continue
-        p_prev = m_pts3d_prev[inst_pair]
-        p_curr_t = m_pts3d_curr_valid[inst_pair]
+        fit_sel = inst_pair
+        if prefer_core_icp and core_mask_kpts is not None and len(core_mask_kpts) == n:
+            core_pair = inst_pair & np.asarray(core_mask_kpts, dtype=bool)
+            if int(np.sum(core_pair)) >= min_pts:
+                fit_sel = core_pair
+        p_prev = m_pts3d_prev[fit_sel]
+        if float(np.median(p_prev[:, 2])) > max_icp_depth:
+            continue
+        p_curr_t = m_pts3d_curr_valid[fit_sel]
         p_curr_t1 = (p_curr_t @ T_rel[:3, :3].T) + T_rel[:3, 3]
         clusters_prev[int(uid)] = p_prev
         clusters_curr_in_t1[int(uid)] = p_curr_t1

@@ -1,8 +1,5 @@
 """Selective and mask-only hard feature filtering for Dynamic Stereo VO.
 
-Implements FR-15 (docs/PROJECT_DEFINITION.md §4.3-1 & §5.1) and IR-4:
-    `hard_filter.apply(kpts, M, is_moving, cfg) -> kpts_filtered`
-
 Modes (`semantic.mode` in YAML):
     - `mask_only` (`M2-mask`, DS-SLAM / DynaSLAM replay): drops EVERY keypoint where `M(x, y) == 1`.
     - `hard_temporal` (`M2`, Selective Temporal-Aware): drops a keypoint **iff** `M(x, y) == 1`
@@ -15,8 +12,8 @@ from typing import Any, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-from semantic.dynamic_mask import _dilate, sample_at
-from semantic.segmentation import _semantic_cfg
+from semantic.dynamic_mask import dilate_mask, sample_at
+from semantic.segmentation import get_semantic_cfg
 
 
 def _extract_xy(kpts: np.ndarray | Sequence[Any]) -> np.ndarray:
@@ -38,7 +35,7 @@ def compute_keep_mask(
     cfg: Mapping[str, Any],
     apply_dilation: bool = True,
 ) -> np.ndarray:
-    """Compute boolean `keep_mask` of keypoints retained after hard dynamic filtering (FR-15).
+    """Compute boolean `keep_mask` of keypoints retained after hard dynamic filtering.
 
     Args:
         kpts: `(N, 2)` array of `(u, v)` pixel coordinates or sequence of `cv2.KeyPoint`.
@@ -59,16 +56,17 @@ def compute_keep_mask(
     if n == 0:
         return np.empty((0,), dtype=bool)
 
-    sem = _semantic_cfg(cfg)
+    sem = get_semantic_cfg(cfg)
     mode = str(sem.get("mode", "hard_temporal")).lower().strip()
     radius = int(sem.get("dilation", 0) or 0) if apply_dilation else 0
+    moving_dilation = max(0, int(sem.get("moving_dilation", 0) or 0))
 
     M_bool = np.asarray(M, dtype=bool)
     h, w = M_bool.shape[:2]
 
     # Mode A: Blind mask-only removal (M2-mask, DS-SLAM / DynaSLAM style)
     if mode == "mask_only":
-        drop_region = _dilate(M_bool.astype(np.uint8), radius).astype(bool) if radius > 0 else M_bool
+        drop_region = dilate_mask(M_bool.astype(np.uint8), radius).astype(bool) if radius > 0 else M_bool
         on_drop = sample_at(drop_region, pts, fill_value=False).astype(bool)
         return ~on_drop
 
@@ -80,18 +78,21 @@ def compute_keep_mask(
 
     # Case 1: 2-D pixel-level moving mask `(H, W)`
     if mov_arr.ndim == 2 and mov_arr.shape == (h, w):
-        drop_region = M_bool & mov_arr
+        drop_region = mov_arr if moving_dilation > 0 else (M_bool & mov_arr)
         if radius > 0 and np.any(drop_region):
-            drop_region = _dilate(drop_region.astype(np.uint8), radius).astype(bool)
+            drop_region = dilate_mask(drop_region.astype(np.uint8), radius).astype(bool)
         on_drop = sample_at(drop_region, pts, fill_value=False).astype(bool)
         return ~on_drop
 
     # Case 2: 1-D per-keypoint moving flags `(N,)`
     if mov_arr.ndim == 1 and len(mov_arr) == n:
-        on_M = sample_at(M_bool, pts, fill_value=False).astype(bool)
-        drop_kpts = on_M & mov_arr
+        if moving_dilation > 0:
+            drop_kpts = mov_arr.copy()
+        else:
+            on_M = sample_at(M_bool, pts, fill_value=False).astype(bool)
+            drop_kpts = on_M & mov_arr
         if radius > 0 and np.any(drop_kpts):
-            # Remove immediate pixel neighbours within radius `r` of moving keypoints (FR-15)
+            # Remove immediate pixel neighbours within radius `r` of moving keypoints
             mov_pts = pts[drop_kpts]
             diff = pts[:, None, :] - mov_pts[None, :, :]
             dists_sq = np.sum(diff * diff, axis=2)
@@ -112,7 +113,7 @@ def apply(
     return_mask: bool = False,
     apply_dilation: bool = True,
 ) -> np.ndarray | list[Any] | Tuple[np.ndarray | list[Any], np.ndarray]:
-    """Filter keypoints using selective (`M2`) or blind (`M2-mask`) hard filtering (FR-15, IR-4).
+    """Filter keypoints using selective (`M2`) or blind (`M2-mask`) hard filtering.
 
     Args:
         kpts: `(N, 2)` numpy array or sequence of `cv2.KeyPoint`.
