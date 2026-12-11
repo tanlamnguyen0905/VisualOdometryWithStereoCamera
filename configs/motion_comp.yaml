@@ -1,8 +1,10 @@
-# M3: Full Hybrid BA (Soft Weighting + Per-Object 6-DoF ICP Motion Compensation + Saliency + Depth Prior)
-# Spec: docs/PROJECT_DEFINITION.md §4.3-3, §4.3-5, §4.4 & §5.1 (FR-17, FR-18, FR-21, FR-28)
+# M3: Full Motion-Only Hybrid BA (Soft Weighting + Decoupled 6-DoF ICP Motion Comp + Unified Chi^2_2)
 
 method: M3_motion_comp
 seed: 42
+
+path:
+  model: ./
 
 feature:
   type: orb                    # Synchronized ORB (fastThreshold=15) across all 5 methods
@@ -30,7 +32,7 @@ ransac:
   iters: 1000
   reproj_thresh: 2.0
   confidence: 0.999
-  protected_classes:
+  protected_classes:             # Active when dense Cityscapes background labels exist; COCO seg uses ~M gating
     - road
     - building
     - pole
@@ -48,9 +50,23 @@ semantic:
   threshold: 0.5
   dilation: 1
   tau_conf: 0.3
-  tau_motion: 2.5
+  tau_motion: 2.5                # Fallback px threshold when relative_motion is false
   temporal_window: 3
   mode: motion_comp
+  relative_motion: true          # Threshold-free 2-DoF Mahalanobis Chi^2_2 test (Package 1 + Package 2)
+  relative_mode: chi2
+  chi2_thresh: 5.991
+  min_static_anchors: 10
+  min_sigma_px: 0.35
+  depth_cov_enabled: true
+  disparity_sigma_px: 0.70
+  depth_far_m: 20.0
+  depth_far_alpha: 0.35
+  fallback_sigma_px: 1.25
+  vote_erosion: 3
+  moving_dilation: 4
+  coherence_enabled: true
+  log_odds_enabled: true
 
 soft_weight:
   enabled: true
@@ -64,15 +80,20 @@ soft_weight:
     moving_car: 0.30
 
 motion_comp:
-  enabled: true                # FR-17: 6-DoF ICP per moving rigid object -> X_comp = T_obj^-1 * X_dyn
+  enabled: true                  # Per-object 6-DoF ICP on rigid moving vehicles -> pseudo-static BA term
   icp_iters: 15
+  decouple_icp_gate: true        # Decouple ICP activation from 1B halo & enforce 3-D quality gates
+  max_icp_depth_m: 28.0
+  max_icp_rmse_m: 0.55
+  min_obj_translation_m: 0.08
+  prefer_core_icp: true
   rigid_classes:
     - car
     - truck
     - bus
 
 depth_prior:
-  enabled: true                # FR-18: lambda * ||Depth - D_sem||^2
+  enabled: true                # lambda * ||Depth - D_sem||^2
   lambda: 0.1
   object_widths:
     car: 1.8

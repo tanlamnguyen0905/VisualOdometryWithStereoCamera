@@ -1,8 +1,10 @@
 # M1: Geometric-Only Baseline (ORB/SuperPoint + Protected RANSAC + Huber BA)
-# Spec: docs/PROJECT_DEFINITION.md §5.1 (FR-28, FR-29) & §6.1
 
 method: M1_baseline
 seed: 42
+
+path: 
+  model: ./
 
 feature:
   type: orb                    # 'superpoint' | 'orb' | 'sift'
@@ -22,15 +24,15 @@ matcher:
   max_epipolar_diff: 2.0       # px (rectified horizontal epipolar tolerance)
 
 triangulation:
-  min_disparity: 1.0           # px (FR-7)
+  min_disparity: 1.0           # px 
   min_depth: 0.5               # m
-  max_depth: 80.0              # m (FR-7)
+  max_depth: 80.0              # m 
 
 ransac:
   iters: 1000
   reproj_thresh: 2.0           # px
   confidence: 0.999
-  protected_classes:           # FR-9: 5-point/PnP protected static classes
+  protected_classes:           # 5-point/PnP protected static classes
     - road
     - building
     - pole
@@ -47,8 +49,8 @@ semantic:
     - bicycle
   threshold: 0.5
   dilation: 1                  # px
-  tau_conf: 0.3                # FR-13: skip frame if mean dynamic conf < tau_conf
-  tau_motion: 2.5              # px (FR-14: 3-frame residual threshold)
+  tau_conf: 0.3                # skip frame if mean dynamic conf < tau_conf
+  tau_motion: 2.5              # px (3-frame residual threshold)
   temporal_window: 3           # frames (t-2..t)
   mode: none                   # 'none' | 'mask_only' | 'hard_temporal' | 'soft_weight' | 'motion_comp'
 
@@ -73,7 +75,7 @@ motion_comp:
 
 depth_prior:
   enabled: false
-  lambda: 0.0                  # FR-18: disabled in M1
+  lambda: 0.0                  # disabled in M1
   object_widths:
     car: 1.8                   # m
     truck: 2.5                 # m
@@ -81,5 +83,5 @@ depth_prior:
     person: 0.6                # m
 
 evaluation:
-  align: se3                   # 'none' | 'se3' | 'sim3' (FR-23)
+  align: se3                   # 'none' | 'se3' | 'sim3'
 

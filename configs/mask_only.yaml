@@ -1,10 +1,10 @@
 # M2-mask: Blind Dynamic Removal (DS-SLAM / DynaSLAM Replay Baseline)
 # Deletes all keypoints with M(x,y) == 1 regardless of motion state (no temporal check, no W).
-# Spec: docs/PROJECT_DEFINITION.md §5.1 (FR-15, FR-28, IR-6) & §6.1
 
 method: M2_mask_only
 seed: 42
-
+path:
+  model: ./
 feature:
   type: orb
   nfeatures: 2000

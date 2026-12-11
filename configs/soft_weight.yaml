@@ -1,10 +1,10 @@
-# M2b: Adaptive Soft-Weighting in Bundle Adjustment + Saliency Sampling
-# Uses diagonal weight matrix W (Sigma w_i ||e_i||^2) instead of binary 0/1 drop.
-# Spec: docs/PROJECT_DEFINITION.md §4.3-2, §4.3-4 & §5.1 (FR-5, FR-16, FR-28)
+# M2b: Adaptive Soft-Weighting in Motion-Only Hybrid BA + Unified Chi^2_2 Motion Classifier
+# Uses continuous diagonal weight matrix W (Sigma w_i * rho_Huber(||e_i||^2)) instead of binary 0/1 drop.
 
 method: M2b_soft_weight
 seed: 42
-
+path:
+  model: ./
 feature:
   type: orb                    # Synchronized ORB (fastThreshold=15) across all 5 methods
   nfeatures: 2000
@@ -13,7 +13,7 @@ feature:
   nms_radius: 4
 
 saliency:
-  enabled: true                # FR-5: rho(x,y) = alpha*(1 - P_dyn) + beta*||grad I||
+  enabled: true                # rho(x,y) = alpha*(1 - P_dyn) + beta*||grad I||
   alpha: 0.7
   beta: 0.3
 
@@ -31,7 +31,7 @@ ransac:
   iters: 1000
   reproj_thresh: 2.0
   confidence: 0.999
-  protected_classes:
+  protected_classes:             # Active when dense Cityscapes background labels exist; COCO seg uses ~M gating
     - road
     - building
     - pole
@@ -49,9 +49,23 @@ semantic:
   threshold: 0.5
   dilation: 1
   tau_conf: 0.3
-  tau_motion: 2.5
+  tau_motion: 2.5                # Fallback px threshold when relative_motion is false
   temporal_window: 3
   mode: soft_weight
+  relative_motion: true          # Threshold-free 2-DoF Mahalanobis Chi^2_2 test (Package 1 + Package 2)
+  relative_mode: chi2
+  chi2_thresh: 5.991
+  min_static_anchors: 10
+  min_sigma_px: 0.35
+  depth_cov_enabled: true
+  disparity_sigma_px: 0.70
+  depth_far_m: 20.0
+  depth_far_alpha: 0.35
+  fallback_sigma_px: 1.25
+  vote_erosion: 3
+  moving_dilation: 4
+  coherence_enabled: true
+  log_odds_enabled: true
 
 soft_weight:
   enabled: true

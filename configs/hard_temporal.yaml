@@ -1,9 +1,10 @@
-# M2: Temporal-Aware Selective Hard Filter
-# Drops keypoints only if M(x,y) == 1 AND 3-frame residual > tau_motion (keeps parked cars 100%).
-# Spec: docs/PROJECT_DEFINITION.md §4.3-1 & §5.1 (FR-14, FR-15, FR-28)
+# M2: Temporal-Aware Selective Hard Filter (Unified Chi^2_2 + Stereo Depth Cov + Asymmetric Morphology + Log-Odds)
+# Drops keypoints only on confirmed moving instances/halos while keeping parked cars 100%.
 
 method: M2_hard_temporal
 seed: 42
+path: 
+  model: ./
 
 feature:
   type: orb
@@ -31,7 +32,7 @@ ransac:
   iters: 1000
   reproj_thresh: 2.0
   confidence: 0.999
-  protected_classes:
+  protected_classes:             # Active when dense Cityscapes background labels exist; COCO seg uses ~M gating
     - road
     - building
     - pole
@@ -49,9 +50,23 @@ semantic:
   threshold: 0.5
   dilation: 1
   tau_conf: 0.3
-  tau_motion: 2.5              # px: 3-frame reprojection residual gate (t-2..t)
+  tau_motion: 2.5                # Fallback px threshold when relative_motion is false
   temporal_window: 3
   mode: hard_temporal
+  relative_motion: true          # Threshold-free 2-DoF Mahalanobis Chi^2_2 test (Package 1 + Package 2)
+  relative_mode: chi2
+  chi2_thresh: 5.991             # Chi^2_{2, 0.95} critical value
+  min_static_anchors: 10
+  min_sigma_px: 0.35
+  depth_cov_enabled: true        # Analytical stereo-ray & far-depth covariance propagation
+  disparity_sigma_px: 0.70
+  depth_far_m: 20.0
+  depth_far_alpha: 0.35
+  fallback_sigma_px: 1.25
+  vote_erosion: 3                # O(1) core erosion for voting + moving halo sweep
+  moving_dilation: 4
+  coherence_enabled: true        # 2-D rigid directional coherence + temporal Log-Odds
+  log_odds_enabled: true
 
 soft_weight:
   enabled: false
