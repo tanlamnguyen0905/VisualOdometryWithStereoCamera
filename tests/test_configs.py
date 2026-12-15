@@ -55,11 +55,10 @@ def test_config_method_progression() -> None:
     assert m2b["saliency"]["enabled"] is True
     assert m2b["motion_comp"]["enabled"] is False
 
-    # M3: full hybrid BA (soft weighting + ICP motion comp + saliency + depth prior)
+    # M3: full hybrid BA (soft weighting + ICP motion comp + saliency)
     assert m3["soft_weight"]["enabled"] is True
     assert m3["motion_comp"]["enabled"] is True
-    assert m3["depth_prior"]["enabled"] is True
-    assert m3["depth_prior"]["lambda"] > 0.0
+    assert m3["saliency"]["enabled"] is True
 
 
 def test_validate_config_schema_catches_missing_keys() -> None:

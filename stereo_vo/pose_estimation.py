@@ -6,7 +6,6 @@ Implements:
     -  Hybrid Bundle Adjustment objective E:
           E = sum_{i in static} rho(||e_reproj(i)||^2)
             + sum_{j in comp}   w_sem(j) * rho(||e_reproj(j)||^2)
-            + lambda * sum_{k}  ||Depth(k) - D_sem(k)||^2
 
 Note on Jacobian with object velocity:
     When estimating camera pose theta = (rvec, tvec) in R^6, the 2x6 reprojection Jacobian is
@@ -22,6 +21,7 @@ Note on Jacobian with object velocity:
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any, Mapping, Optional, Sequence, Tuple
 
@@ -34,6 +34,8 @@ try:
     import cv2
 except ImportError:  # pragma: no cover
     cv2 = None  # type: ignore[assignment]
+
+logger = logging.getLogger(__name__)
 
 # Cityscapes label IDs for protected static classes {road: 0, building: 2, pole: 5}
 CITYSCAPES_NAME_TO_ID: dict[str, int] = {
@@ -151,7 +153,14 @@ def _solve_pnp_ransac(
                 confidence=float(confidence),
                 flags=flag,
             )
-        except cv2.error:
+        except cv2.error as exc:
+            logger.warning(
+                "_solve_pnp_ransac: OpenCV solvePnPRansac failed (n=%d, flag=%s, use_guess=%s): %s",
+                n,
+                flag,
+                use_guess,
+                exc,
+            )
             ok, rvec, tvec, inliers = False, r_in, t_in, None
 
         if not ok or inliers is None or len(inliers) == 0:
@@ -189,17 +198,13 @@ def refine_hybrid_ba(
     pts3d_comp: Optional[np.ndarray] = None,
     pts2d_comp: Optional[np.ndarray] = None,
     weights_comp: Optional[np.ndarray] = None,
-    depths_pred: Optional[np.ndarray] = None,
-    depths_semantic: Optional[np.ndarray] = None,
-    depth_lambda: float = 0.0,
     f_scale: float = 1.0,
 ) -> Tuple[np.ndarray, np.ndarray, dict[str, float]]:
     """Minimize the 2-view Motion-Only (Pose-Only) Hybrid BA objective `E` via Levenberg-Marquardt.
 
     Refines the 6-DoF relative camera pose `(rvec, tvec)` against fixed reference 3D landmarks:
         `E = sum_{i in static} w_i * rho_Huber(||e_reproj(i)||^2)
-           + sum_{j in comp}   w_sem(j) * rho_Huber(||e_reproj(j)||^2)
-           + lambda * sum_{k}  ||Depth(k) - D_semantic(k)||^2`
+           + sum_{j in comp}   w_sem(j) * rho_Huber(||e_reproj(j)||^2)`
 
     Args:
         pts3d_static: `(N_s, 3)` inlier static 3D landmarks.
@@ -211,9 +216,6 @@ def refine_hybrid_ba(
         pts3d_comp: Optional `(N_c, 3)` ICP-warped pseudo-static 3D points `X_comp = T_obj^-1 X_dyn`.
         pts2d_comp: Optional `(N_c, 2)` 2D observations for compensated points.
         weights_comp: Optional `(N_c,)` semantic confidence weights `w_sem(j)`.
-        depths_pred: Optional `(N_d,)` current landmark depths `Z` for depth-prior term.
-        depths_semantic: Optional `(N_d,)` semantic bbox depth priors `D_sem`.
-        depth_lambda: Regularization weight `lambda >= 0`.
         f_scale: Huber loss inlier scale in pixels (`default = 1.0`).
 
     Returns:
@@ -243,21 +245,8 @@ def refine_hybrid_ba(
         else:
             sqrt_w_c = np.full((len(p3d_c), 1), np.sqrt(0.3), dtype=np.float64)
 
-    has_depth_prior = (
-        depth_lambda > 0.0
-        and depths_pred is not None
-        and depths_semantic is not None
-        and len(depths_pred) > 0
-        and len(depths_pred) == len(depths_semantic)
-    )
-    if has_depth_prior:
-        d_pred = np.asarray(depths_pred, dtype=np.float64)
-        d_sem = np.asarray(depths_semantic, dtype=np.float64)
-        sqrt_lam = float(np.sqrt(depth_lambda))
-
     fx, fy = float(K[0, 0]), float(K[1, 1])
     cx, cy = float(K[0, 2]), float(K[1, 2])
-    n_d = min(len(d_pred), n_s) if has_depth_prior else 0
 
     def _project_fast(pts3d: np.ndarray, R: np.ndarray, t: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         X_cam = (pts3d @ R.T) + t.reshape(1, 3)
@@ -269,21 +258,14 @@ def refine_hybrid_ba(
     def _residual_vector(params: np.ndarray) -> np.ndarray:
         R_p = _rodrigues_to_mat(params[:3])
         tvec_p = params[3:6]
-        proj_s, X_cam_s = _project_fast(pts3d_static, R_p, tvec_p)
+        proj_s, _ = _project_fast(pts3d_static, R_p, tvec_p)
         res_s = ((proj_s - pts2d_static) * sqrt_w_s).reshape(-1)
-        if not has_comp and not has_depth_prior:
+        if not has_comp:
             return res_s
 
-        parts = [res_s]
-        if has_comp:
-            proj_c, _ = _project_fast(p3d_c, R_p, tvec_p)
-            parts.append(((proj_c - p2d_c) * sqrt_w_c).reshape(-1))
-
-        if has_depth_prior:
-            res_d = sqrt_lam * (X_cam_s[:n_d, 2] - d_sem[:n_d])
-            parts.append(res_d)
-
-        return np.concatenate(parts)
+        proj_c, _ = _project_fast(p3d_c, R_p, tvec_p)
+        res_c = ((proj_c - p2d_c) * sqrt_w_c).reshape(-1)
+        return np.concatenate((res_s, res_c))
 
     def _proj_jacobian(
         pts3d: np.ndarray,
@@ -330,22 +312,12 @@ def refine_hybrid_ba(
         R_p, dR_dr = cv2.Rodrigues(rvec_p)
         if dR_dr.shape == (9, 3):
             dR_dr = dR_dr.T
-        J_s, dZ_dr_s = _proj_jacobian(pts3d_static, R_p, tvec_p, dR_dr, sqrt_w_s)
-        if not has_comp and not has_depth_prior:
+        J_s, _ = _proj_jacobian(pts3d_static, R_p, tvec_p, dR_dr, sqrt_w_s)
+        if not has_comp:
             return J_s
 
-        parts = [J_s]
-        if has_comp:
-            J_c, _ = _proj_jacobian(p3d_c, R_p, tvec_p, dR_dr, sqrt_w_c)
-            parts.append(J_c)
-
-        if has_depth_prior:
-            J_d = np.zeros((n_d, 6), dtype=np.float64)
-            J_d[:, 0:3] = sqrt_lam * dZ_dr_s[:n_d]
-            J_d[:, 5] = sqrt_lam
-            parts.append(J_d)
-
-        return np.vstack(parts)
+        J_c, _ = _proj_jacobian(p3d_c, R_p, tvec_p, dR_dr, sqrt_w_c)
+        return np.vstack((J_s, J_c))
 
     x0 = np.concatenate((np.asarray(rvec_init, dtype=np.float64).reshape(3), np.asarray(tvec_init, dtype=np.float64).reshape(3)))
     sol = least_squares(
@@ -373,7 +345,6 @@ def estimate(
     compensated_pts3d: Optional[np.ndarray] = None,
     compensated_pts2d: Optional[np.ndarray] = None,
     compensated_weights: Optional[np.ndarray] = None,
-    depths_semantic: Optional[np.ndarray] = None,
     return_details: bool = False,
     refine_ba: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray] | Tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
@@ -398,7 +369,6 @@ def estimate(
         compensated_pts3d: Optional `(N_c, 3)` ICP-warped dynamic 3D points.
         compensated_pts2d: Optional `(N_c, 2)` 2D observations for compensated points.
         compensated_weights: Optional `(N_c,)` soft weights for compensated points.
-        depths_semantic: Optional `(N,)` semantic bbox depth priors `D_sem`.
         return_details: If True, return a 4th dict containing `pose_4x4`, `hessian_cond`, `hessian_rank`,
             `protected_init_used`, and `reproj_errors`.
 
@@ -413,7 +383,6 @@ def estimate(
     n = len(p3d)
 
     ransac_cfg = cfg.get("ransac", cfg) if isinstance(cfg, Mapping) else {}
-    depth_cfg = cfg.get("depth_prior", {}) if isinstance(cfg, Mapping) else {}
     motion_cfg = cfg.get("motion_comp", {}) if isinstance(cfg, Mapping) else {}
 
     iters = int(ransac_cfg.get("iters", 1000))
@@ -538,10 +507,8 @@ def estimate(
         }
         return (R_id, t_zero, inliers_empty, details) if return_details else (R_id, t_zero, inliers_empty)
 
-    # Motion-only (pose-only) Hybrid BA refinement on RANSAC inliers (+ optional compensated objects & depth prior)
+    # Motion-only (pose-only) Hybrid BA refinement on RANSAC inliers (+ optional compensated objects)
     w_inliers = weights_1d[inlier_mask] if weights_1d is not None else None
-    d_sem_inliers = depths_semantic[inlier_mask] if depths_semantic is not None and len(depths_semantic) == n else None
-    depth_lambda = float(depth_cfg.get("lambda", 0.0)) if bool(depth_cfg.get("enabled", False)) else 0.0
 
     comp_enabled = bool(motion_cfg.get("enabled", True)) if isinstance(motion_cfg, Mapping) else True
     c_p3d = compensated_pts3d if comp_enabled else None
@@ -560,9 +527,6 @@ def estimate(
             pts3d_comp=c_p3d,
             pts2d_comp=c_p2d,
             weights_comp=c_w,
-            depths_pred=p3d[inlier_mask, 2],
-            depths_semantic=d_sem_inliers,
-            depth_lambda=depth_lambda,
         )
         t_ba_ms = (time.perf_counter() - t_ba_start) * 1000.0
     else:

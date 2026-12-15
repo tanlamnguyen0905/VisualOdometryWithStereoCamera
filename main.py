@@ -95,7 +95,6 @@ REQUIRED_CONFIG_SECTIONS: dict[str, tuple[str, ...]] = {
     "semantic": ("model", "classes", "threshold", "dilation", "tau_conf", "tau_motion"),
     "soft_weight": ("alpha", "table"),
     "motion_comp": ("enabled", "icp_iters"),
-    "depth_prior": ("lambda",),
     "evaluation": ("align",),
 }
 

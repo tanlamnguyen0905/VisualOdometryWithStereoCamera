@@ -73,15 +73,6 @@ motion_comp:
     - truck
     - bus
 
-depth_prior:
-  enabled: false
-  lambda: 0.0                  # disabled in M1
-  object_widths:
-    car: 1.8                   # m
-    truck: 2.5                 # m
-    bus: 2.6                   # m
-    person: 0.6                # m
-
 evaluation:
   align: se3                   # 'none' | 'se3' | 'sim3'
 

@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 import hashlib
 import importlib.metadata
 import json
+import logging
 import os
 import platform
 import queue
@@ -48,6 +49,8 @@ KP_DYNAMIC_REJECTED = 2
 KP_MOTION_COMPENSATED = 3
 KP_GEOMETRIC_OUTLIER = 4
 
+logger = logging.getLogger(__name__)
+
 _TRACKED_PACKAGES = (
     "numpy",
     "scipy",
@@ -78,8 +81,8 @@ def _seed_everything(seed: int) -> None:
             torch_mod.manual_seed(seed_int)
             if torch_mod.cuda.is_available():
                 torch_mod.cuda.manual_seed_all(seed_int)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("_seed_everything: failed to seed torch RNG (seed=%d): %s", seed_int, exc)
 
 
 def _get_git_commit() -> str:
@@ -91,7 +94,8 @@ def _get_git_commit() -> str:
             timeout=2.0,
         )
         return out.decode("utf-8").strip() or "unknown"
-    except Exception:
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("_get_git_commit: unable to resolve git HEAD: %s", exc)
         return "unknown"
 
 
@@ -123,8 +127,8 @@ def _collect_reproducibility_metadata(
             cuda_available = bool(torch_mod.cuda.is_available())
             if cuda_available:
                 gpu_name = str(torch_mod.cuda.get_device_name(0))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("_collect_reproducibility_metadata: failed to query CUDA device: %s", exc)
 
     pkg_versions: dict[str, str] = {}
     for pkg in _TRACKED_PACKAGES:
@@ -337,19 +341,13 @@ class StereoVOPipeline:
         compute_reproj_res_fn: Optional[Any] = None
         compute_reproj_vecs_fn: Optional[Any] = None
         compute_ray_sens_fn: Optional[Any] = None
-        compute_rel_res_fn: Optional[Any] = None
-        compute_gated_rel_res_fn: Optional[Any] = None
         compute_chi2_fn: Optional[Any] = None
-        compute_mad_fn: Optional[Any] = None
         filter_dynamic_fn: Optional[Any] = None
         filter_dynamic_stateful_fn: Optional[Any] = None
         build_motion_masks_fn: Optional[Any] = None
         compute_keep_mask_fn: Optional[Any] = None
         compute_soft_weights_fn: Optional[Any] = None
         compensate_rigid_objects_fn: Optional[Any] = None
-        extract_bboxes_fn: Optional[Any] = None
-        compute_semantic_depths_fn: Optional[Any] = None
-        regularize_for_tri_fn: Optional[Any] = None
         ignore_label_val = 255
         saliency_enabled = bool(self.cfg.get("saliency", {}).get("enabled", False))
         sem_subcfg = self.cfg.get("semantic", {}) if isinstance(self.cfg.get("semantic"), Mapping) else {}
@@ -382,7 +380,6 @@ class StereoVOPipeline:
         motion_comp_enabled = (not self.no_compensation) and bool(
             self.cfg.get("motion_comp", {}).get("enabled", False)
         )
-        depth_prior_enabled = bool(self.cfg.get("depth_prior", {}).get("enabled", False))
 
         if self.semantic_enabled:
             from semantic.dynamic_mask import build_mask_from_result, mask_ratio as _mask_ratio, sample_at
@@ -390,19 +387,11 @@ class StereoVOPipeline:
             from semantic.temporal_filter import (
                 build_motion_masks,
                 compute_chi2_scores,
-                compute_gated_relative_residuals,
-                compute_mad_scores,
-                compute_relative_residuals,
                 compute_reprojection_residual_vectors,
                 compute_reprojection_residuals,
                 compute_stereo_ray_sensitivity,
                 filter_dynamic,
                 filter_dynamic_stateful,
-            )
-            from semantic_vo.depth_prior import (
-                compute_semantic_depths,
-                extract_bboxes_from_instances,
-                regularize_for_triangulation,
             )
             from semantic_vo.hard_filter import compute_keep_mask
             from semantic_vo.motion_compensation import compensate_rigid_objects
@@ -414,19 +403,13 @@ class StereoVOPipeline:
             compute_reproj_res_fn = compute_reprojection_residuals
             compute_reproj_vecs_fn = compute_reprojection_residual_vectors
             compute_ray_sens_fn = compute_stereo_ray_sensitivity
-            compute_rel_res_fn = compute_relative_residuals
-            compute_gated_rel_res_fn = compute_gated_relative_residuals
             compute_chi2_fn = compute_chi2_scores
-            compute_mad_fn = compute_mad_scores
             filter_dynamic_fn = filter_dynamic
             filter_dynamic_stateful_fn = filter_dynamic_stateful
             build_motion_masks_fn = build_motion_masks
             compute_keep_mask_fn = compute_keep_mask
             compute_soft_weights_fn = compute_soft_weights
             compensate_rigid_objects_fn = compensate_rigid_objects
-            extract_bboxes_fn = extract_bboxes_from_instances
-            compute_semantic_depths_fn = compute_semantic_depths
-            regularize_for_tri_fn = regularize_for_triangulation
             ignore_label_val = IGNORE_LABEL
 
             if self._segmenter is not None:
@@ -498,7 +481,9 @@ class StereoVOPipeline:
             img_l = frame_pair.image_left
             img_r = frame_pair.image_right
 
-            # Kick off right-image feature extraction immediately so CPU overlaps with GPU YOLO
+            # Kick off right-image feature extraction immediately so CPU overlaps with GPU YOLO.
+            # Keep grid-stratified sampling (P_dyn=None) on img_r so right keypoints cover the same
+            # spatial cells as left saliency-sampled keypoints for high stereo match recall.
             t_feat_r_start = time.perf_counter()
             fut_r = feat_pool.submit(extract, img_r, self.cfg, None)
 
@@ -522,7 +507,6 @@ class StereoVOPipeline:
             w_mean = 1.0
             sem_skipped = False
             e_base_px = 0.0
-            bboxes_curr: list[dict[str, Any]] = []
 
             if self.semantic_enabled and seg_engine is not None and build_mask_from_result_fn is not None:
                 t0 = time.perf_counter()
@@ -536,14 +520,6 @@ class StereoVOPipeline:
                 sem_skipped = bool(seg_res.skipped)
                 sem_labels_map = None if sem_skipped else seg_res.labels
                 inst_ids_curr = None if sem_skipped else seg_res.instance_ids
-                if (
-                    depth_prior_enabled
-                    and not sem_skipped
-                    and sem_labels_map is not None
-                    and inst_ids_curr is not None
-                    and extract_bboxes_fn is not None
-                ):
-                    bboxes_curr = extract_bboxes_fn(sem_labels_map, inst_ids_curr, self.cfg)
 
             # 1) Feature Extraction — img_r was launched before seg; now run img_l concurrently
             t0 = time.perf_counter()
@@ -571,8 +547,6 @@ class StereoVOPipeline:
                 disparities=stereo_m["disparities"],
                 calib=calib,
                 cfg=self.cfg,
-                depth_prior_fn=regularize_for_tri_fn if (depth_prior_enabled and bboxes_curr) else None,
-                semantic_bboxes=bboxes_curr if (depth_prior_enabled and bboxes_curr) else None,
             )
             valid_stereo_idx_l = stereo_m["idx_l"][tri_curr["valid_indices"]]
             pts3d_curr = tri_curr["pts_3d"]
@@ -840,39 +814,6 @@ class StereoVOPipeline:
                             e_base_px = float(rel_diag.get("e_base_eff", 0.0))
                             if "centered_vecs" in rel_diag:
                                 centered_vecs_for_filter = rel_diag["centered_vecs"]
-                        elif rel_motion_mode == "mad" and compute_mad_fn is not None:
-                            residuals_for_filter, rel_diag = compute_mad_fn(
-                                residuals=residuals,
-                                static_inlier_mask=static_inlier_mask,
-                                has_t2=has_t2_mask,
-                                min_sigma_px=stat_min_sigma_px,
-                                min_static_anchors=min_static_anchors,
-                            )
-                            e_base_px = float(rel_diag.get("e_base_eff", 0.0))
-                        elif rel_motion_mode == "gated" and compute_gated_rel_res_fn is not None:
-                            residuals_for_filter, rel_diag = compute_gated_rel_res_fn(
-                                residuals=residuals,
-                                static_inlier_mask=static_inlier_mask,
-                                has_t2=has_t2_mask,
-                                e0=gated_e0,
-                                rho_lo=gated_rho_lo,
-                                rho_hi=gated_rho_hi,
-                                err_lo=gated_err_lo,
-                                err_hi=gated_err_hi,
-                                shift_min=gated_shift_min,
-                                shift_max=gated_shift_max,
-                                min_static_anchors=min_static_anchors,
-                            )
-                            e_base_px = float(rel_diag.get("e_base_eff", 0.0))
-                        elif compute_rel_res_fn is not None:
-                            residuals_for_filter, rel_diag = compute_rel_res_fn(
-                                residuals=residuals,
-                                static_inlier_mask=static_inlier_mask,
-                                has_t2=has_t2_mask,
-                                e_base_cap=e_base_cap,
-                                min_static_anchors=min_static_anchors,
-                            )
-                            e_base_px = float(rel_diag.get("e_base_eff", 0.0))
 
                     moving_inst_ids_for_mask: Optional[list[int]] = None
                     if use_stateful_filter and filter_dynamic_stateful_fn is not None:
@@ -988,15 +929,6 @@ class StereoVOPipeline:
             if n_kept >= 6:
                 kept_lbls = sem_labels_matched[keep_mask] if sem_labels_matched is not None else None
                 kept_weights = soft_weights_kpts[keep_mask] if soft_weights_kpts is not None else None
-                kept_d_sem: Optional[np.ndarray] = None
-                if depth_prior_enabled and bboxes_curr and compute_semantic_depths_fn is not None:
-                    kept_d_sem, _ = compute_semantic_depths_fn(
-                        m_pts2d_curr[keep_mask],
-                        bboxes_curr,
-                        calib.f,
-                        self.cfg,
-                        fallback_depths=m_pts3d[keep_mask, 2],
-                    )
                 _, _, inlier_sub, details = estimate_pose(
                     pts3d=m_pts3d[keep_mask],
                     pts2d=m_pts2d_curr[keep_mask],
@@ -1007,7 +939,6 @@ class StereoVOPipeline:
                     compensated_pts3d=comp_pts3d,
                     compensated_pts2d=comp_pts2d,
                     compensated_weights=comp_weights,
-                    depths_semantic=kept_d_sem,
                     return_details=True,
                 )
                 pose_rel = details["pose_4x4"]

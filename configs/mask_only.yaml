@@ -72,15 +72,6 @@ motion_comp:
     - truck
     - bus
 
-depth_prior:
-  enabled: false
-  lambda: 0.0
-  object_widths:
-    car: 1.8
-    truck: 2.5
-    bus: 2.6
-    person: 0.6
-
 evaluation:
   align: se3
 

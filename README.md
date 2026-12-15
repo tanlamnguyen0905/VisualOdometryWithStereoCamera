@@ -14,8 +14,7 @@ Classical Stereo VO assumes most observed landmarks are static; moving vehicles 
 2. **Adaptive Soft-Weighting in Motion-Only BA (`semantic_vo/soft_weighting.py`):** Replaces binary `0/1` feature deletion with a continuous diagonal confidence weight matrix `W` in 2-view Motion-Only (Pose-Only) Hybrid BA (`Σ w_i · ρ_Huber(‖e_i‖²)`).
 3. **Decoupled Dual-Gate 6-DoF Motion Compensation (`semantic_vo/motion_compensation.py`):** Estimates rigid-body object motion `T_obj ∈ SE(3)` via core-preferential Kabsch/ICP strictly on high-confidence rigid vehicle clusters (`car`, `truck`, `bus`, $Z_{\text{med}} \le 28\text{ m}$) and warps dynamic 3D points into pseudo-static BA constraints.
 4. **Semantic Saliency Sampling (`stereo_vo/saliency.py`):** Computes spatial density `ρ(x,y) = α(1 - P_dyn) + β‖∇I‖` with grid-stratified NMS for uniform static keypoint coverage and improved Hessian conditioning.
-5. **Object-Size Depth Prior (`semantic_vo/depth_prior.py`):** Regularizes stereo depth `Z = f·B / d` with semantic bounding-box width priors (`λ‖Depth - D_sem‖²`).
-6. **Real-Time VO Backend & Interactive Tooling:** Analytic-Jacobian Motion-Only Hybrid BA, exact wall-clock RANSAC/BA telemetry, async I/O prefetch, offline mask caching (`data/masks/`), and an interactive **Streamlit Dashboard** (`app.py`).
+5. **Real-Time VO Backend & Interactive Tooling:** Analytic-Jacobian Motion-Only Hybrid BA, exact wall-clock RANSAC/BA telemetry, async I/O prefetch, offline mask caching (`data/masks/`), and an interactive **Streamlit Dashboard** (`app.py`).
 
 ---
 
@@ -61,7 +60,7 @@ VisualOdometryWithStereoCamera/
 ├── evaluation/                 # ATE (SE3/Sim3), KITTI RPE, diagnostics, 2D/3D plots
 ├── scripts/                    # Batch KITTI 00–10 runner, baseline runners, Pareto plots, ablations
 ├── semantic/                   # YOLOv8s-Seg wrapper, LUT dynamic mask, 3-frame temporal filter
-├── semantic_vo/                # Hard filter, soft weighting (W), 6-DoF ICP motion comp, depth prior
+├── semantic_vo/                # Hard filter, soft weighting (W), 6-DoF ICP motion comp
 ├── stereo_vo/                  # Dataset loader, ORB/saliency NMS, matching, triangulation, PnP/Hybrid BA, pipeline
 ├── tests/                      # Unit & integration test suite (pytest)
 ├── app.py                        # Interactive Streamlit dashboard
@@ -109,7 +108,7 @@ uv run python main.py --config configs/hard_temporal.yaml --seq data/sequences/0
 # M2b: Adaptive soft-weighting in BA
 uv run python main.py --config configs/soft_weight.yaml --seq data/sequences/09 --out experiments/m2b_09
 
-# M3: Full Hybrid BA (soft weighting + 6-DoF ICP motion comp + saliency + depth prior)
+# M3: Full Hybrid BA (soft weighting + 6-DoF ICP motion comp + saliency)
 uv run python main.py --config configs/motion_comp.yaml --seq data/sequences/09 --out experiments/m3_09
 ```
 

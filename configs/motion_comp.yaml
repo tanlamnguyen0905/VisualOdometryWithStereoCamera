@@ -92,15 +92,6 @@ motion_comp:
     - truck
     - bus
 
-depth_prior:
-  enabled: true                # lambda * ||Depth - D_sem||^2
-  lambda: 0.1
-  object_widths:
-    car: 1.8
-    truck: 2.5
-    bus: 2.6
-    person: 0.6
-
 evaluation:
   align: se3
 

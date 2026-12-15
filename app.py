@@ -205,7 +205,6 @@ def main() -> None:
             use_chi2_unified = bool(base_cfg.get("semantic", {}).get("relative_motion", False))
             soft_weight_alpha = float(base_cfg.get("soft_weight", {}).get("alpha", 0.8))
             icp_iters = int(base_cfg.get("motion_comp", {}).get("icp_iters", 15))
-            depth_prior_lambda = float(base_cfg.get("depth_prior", {}).get("lambda", 0.0))
             saliency_toggle = bool(base_cfg.get("saliency", {}).get("enabled", False))
             if sem_mode_active:
                 st.divider()
@@ -253,13 +252,6 @@ def main() -> None:
                         max_value=30,
                         value=int(base_cfg.get("motion_comp", {}).get("icp_iters", 15)),
                         step=5,
-                    )
-                    depth_prior_lambda = st.slider(
-                        "Trọng số Depth Prior λ",
-                        min_value=0.0,
-                        max_value=1.0,
-                        value=float(base_cfg.get("depth_prior", {}).get("lambda", 0.1)),
-                        step=0.05,
                     )
                 saliency_toggle = st.checkbox(
                     "Bật Semantic Saliency Sampling",
@@ -379,8 +371,6 @@ def main() -> None:
                 cfg_run["semantic"]["tau_motion"] = float(sem_tau_motion)
                 cfg_run.setdefault("soft_weight", {})["alpha"] = float(soft_weight_alpha)
                 cfg_run.setdefault("motion_comp", {})["icp_iters"] = int(icp_iters)
-                cfg_run.setdefault("depth_prior", {})["lambda"] = float(depth_prior_lambda)
-                cfg_run["depth_prior"]["enabled"] = bool(depth_prior_lambda > 0.0)
                 cfg_run.setdefault("saliency", {})["enabled"] = bool(saliency_toggle)
                 offline_dir_arg = Path("data/masks") / selected_seq_name if use_offline_cache else None
                 model_name = str(cfg_run["semantic"].get("model", "yolov8s-seg.pt"))

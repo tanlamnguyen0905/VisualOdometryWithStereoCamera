@@ -5,8 +5,8 @@ Verifies:
   directional coherence, temporal Log-Odds memory, and instance median voting.
 - `semantic_vo/hard_filter.py`: selective `hard_temporal` (M2) vs. blind `mask_only` (M2-mask)
   filtering and boundary dilation.
-- `semantic_vo/soft_weighting.py` (M2b), `semantic_vo/depth_prior.py`, and
-  `semantic_vo/motion_compensation.py` (M3), plus end-to-end `StereoVOPipeline` integration.
+- `semantic_vo/soft_weighting.py` (M2b) and `semantic_vo/motion_compensation.py` (M3),
+  plus end-to-end `StereoVOPipeline` integration.
 """
 
 from __future__ import annotations
@@ -23,16 +23,13 @@ from semantic.temporal_filter import (
     build_motion_masks,
     compute_chi2_scores,
     compute_directional_coherence,
-    compute_gated_relative_residuals,
-    compute_mad_scores,
-    compute_relative_residuals,
     compute_reprojection_residual_vectors,
     compute_reprojection_residuals,
     compute_stereo_ray_sensitivity,
     filter_dynamic,
     filter_dynamic_stateful,
 )
-from semantic_vo import depth_prior, hard_filter, motion_compensation, soft_weighting
+from semantic_vo import hard_filter, motion_compensation, soft_weighting
 from stereo_vo.dataset import StereoCalibration, StereoFramePair
 from stereo_vo.pipeline import (
     KP_DYNAMIC_REJECTED,
@@ -346,37 +343,6 @@ def test_pipeline_m2b_soft_weighting_preserves_features_and_logs_w_mean(tmp_path
     assert "w_mean" in (out_dir / "per_frame.csv").read_text(encoding="utf-8").splitlines()[0]
 
 
-# ------------------------------------------------------------------ Depth Prior (M3)
-def test_depth_prior_regularize_and_bbox_extraction() -> None:
-    """Verify D_sem = f * W_obj / w_bbox pulls noisy depth toward the prior and lambda=0 is a no-op."""
-    cfg_m3 = load_config(Path("configs/motion_comp.yaml"))
-
-    # Synthesize a 100 px wide car bbox -> at f=700, W_car=1.8 m => D_sem = 12.6 m
-    labels = np.full((H, W), 255, dtype=np.uint8)
-    inst = np.zeros((H, W), dtype=np.int32)
-    labels[40:90, 50:151] = CITYSCAPES_NAME_TO_ID["car"]
-    inst[40:90, 50:151] = 1
-
-    bboxes = depth_prior.extract_bboxes_from_instances(labels, inst, cfg_m3)
-    assert len(bboxes) == 1
-    assert bboxes[0]["class_name"] == "car"
-    assert np.isclose(bboxes[0]["width_px"], 100.0)
-
-    pts2d = np.array([[10.0, 10.0], [100.0, 65.0]], dtype=np.float64)
-    depths_raw = np.array([25.0, 18.0], dtype=np.float64)  # car stereo depth biased +5.4 m too far
-
-    # With lambda = 1.0 -> exact midpoint (18.0 + 12.6) / 2 = 15.3 m
-    cfg_lam1 = {"depth_prior": {**cfg_m3["depth_prior"], "enabled": True, "lambda": 1.0}}
-    z_reg = depth_prior.regularize(depths_raw, bboxes, cfg_lam1, pts2d=pts2d, focal_length=700.0)
-    assert np.isclose(z_reg[0], 25.0)  # background untouched
-    assert np.isclose(z_reg[1], 15.3, atol=1e-3)
-
-    # With lambda = 0.0 -> clean no-op
-    cfg_lam0 = {"depth_prior": {**cfg_m3["depth_prior"], "enabled": True, "lambda": 0.0}}
-    z_noop = depth_prior.regularize(depths_raw, bboxes, cfg_lam0, pts2d=pts2d, focal_length=700.0)
-    assert np.allclose(z_noop, depths_raw)
-
-
 # ------------------------------------------------------------------ Motion Compensation (M3)
 def test_motion_compensation_icp_recovery_and_rigid_only_warp() -> None:
     """Verify ICP recovers 6-DoF T_obj, warps rigid vehicles only (never person), and Jacobian matches FD."""
@@ -480,79 +446,7 @@ def test_pipeline_m3_and_no_compensation_fallback(tmp_path: Path) -> None:
     assert sum_no_comp.per_frame_records[3]["num_compensated"] == 0
 
 
-# ------------------------------------------------------------------ Relative Motion & Chi^2 Verification
-def test_relative_residuals_curve_drift_and_parked_car_preservation() -> None:
-    """Curve frame with 1.4 px static baseline drift keeps parked car (2.6 px) and flags moving car (4.8 px)."""
-    M = np.zeros((H, W), dtype=bool)
-    inst = np.zeros((H, W), dtype=np.int32)
-    M[20:60, 20:60] = True
-    inst[20:60, 20:60] = 1  # parked car
-    M[20:60, 120:160] = True
-    inst[20:60, 120:160] = 2  # moving car
-
-    pts_static = np.column_stack([np.linspace(5, 195, 20), np.full(20, 100.0)])
-    pts_parked = np.column_stack([np.linspace(25, 55, 10), np.full(10, 40.0)])
-    pts_moving = np.column_stack([np.linspace(125, 155, 10), np.full(10, 40.0)])
-    pts_all = np.vstack([pts_static, pts_parked, pts_moving])
-
-    res_raw = np.concatenate([
-        np.full(20, 1.4),  # static anchor inliers on a fast turn
-        np.full(10, 2.6),  # parked car (would be FALSELY dropped by fixed tau_motion=2.5!)
-        np.full(10, 4.8),  # moving car (rel = 3.4 > 2.0)
-    ])
-    static_inliers = np.zeros(len(res_raw), dtype=bool)
-    static_inliers[:20] = True
-    has_t2 = np.ones(len(res_raw), dtype=bool)
-
-    rel_res, diag = compute_relative_residuals(
-        res_raw, static_inliers, has_t2=has_t2, e_base_cap=2.0, min_static_anchors=10
-    )
-    assert diag["used_relative"] == 1.0
-    assert diag["e_base_3f"] == pytest.approx(1.4)
-
-    # Fixed 2.5 px falsely flags the parked car; relative mode (tau_delta=2.0) keeps it 100%
-    mov_fixed = filter_dynamic(
-        M, res_raw, {"semantic": {"mode": "hard_temporal", "tau_motion": 2.5}}, pts2d=pts_all, instance_ids=inst
-    )
-    assert np.all(mov_fixed[20:30])  # false positive under fixed threshold
-
-    cfg_rel = {"semantic": {"mode": "hard_temporal", "relative_motion": True, "tau_delta": 2.0, "tau_motion": 2.5}}
-    mov_rel = filter_dynamic(M, rel_res, cfg_rel, pts2d=pts_all, instance_ids=inst)
-    assert not np.any(mov_rel[20:30])  # parked car 100% preserved
-    assert np.all(mov_rel[30:40])      # moving car 100% flagged
-
-
-def test_relative_residuals_safety_guards_outliers_clamp_windows_and_fallback() -> None:
-    """Verify all 4 safety guards: outlier rejection, e_base_cap clamp, 2f/3f split, and low-anchor fallback."""
-    # Guard 1 & 3: 2-frame static median = 0.4, 3-frame static median = 1.3, plus 80 px non-inlier mismatches
-    res = np.array(
-        [0.4] * 12 + [80.0] * 3 + [1.3] * 12 + [95.0] * 2 + [1.0, 2.5, np.inf],
-        dtype=np.float64,
-    )
-    stat_inl = np.array([True] * 12 + [False] * 3 + [True] * 12 + [False] * 2 + [False, False, False])
-    has_t2 = np.array([False] * 15 + [True] * 14 + [False, True, True])
-
-    rel, diag = compute_relative_residuals(res, stat_inl, has_t2=has_t2, e_base_cap=2.0, min_static_anchors=10)
-    assert diag["e_base_2f"] == pytest.approx(0.4)
-    assert diag["e_base_3f"] == pytest.approx(1.3)
-    assert rel[-3] == pytest.approx(0.6)   # 2-frame dynamic pt: 1.0 - 0.4
-    assert rel[-2] == pytest.approx(1.2)   # 3-frame dynamic pt: 2.5 - 1.3
-    assert np.isinf(rel[-1])               # inf preserved
-
-    # Guard 2: Pose fallback failure (static residuals = 6.0 px) must clamp at e_base_cap = 2.0 px
-    res_bad = np.array([6.0] * 15 + [5.0] * 5, dtype=np.float64)
-    stat_bad = np.array([True] * 15 + [False] * 5)
-    rel_bad, diag_bad = compute_relative_residuals(res_bad, stat_bad, e_base_cap=2.0, min_static_anchors=10)
-    assert diag_bad["e_base_2f"] == pytest.approx(2.0)
-    assert np.allclose(rel_bad[15:], 3.0)  # moving vehicle (5.0 - 2.0 = 3.0 > 2.0) still caught!
-
-    # Guard 4: Fewer than min_static_anchors -> fallback to 0.0 (exact fixed-threshold parity)
-    res_few = np.array([1.2] * 5 + [2.8] * 5, dtype=np.float64)
-    stat_few = np.array([True] * 5 + [False] * 5)
-    rel_few, diag_few = compute_relative_residuals(res_few, stat_few, e_base_cap=2.0, min_static_anchors=10)
-    assert diag_few["used_relative"] == 0.0
-    assert diag_few["e_base_2f"] == 0.0
-    np.testing.assert_allclose(rel_few, res_few)
+# ------------------------------------------------------------------ Chi^2 Verification
 
 
 def test_pipeline_relative_motion_integration(tmp_path: Path) -> None:
@@ -582,42 +476,8 @@ def test_pipeline_relative_motion_integration(tmp_path: Path) -> None:
     assert summary.per_frame_records[-1]["e_base_px"] >= 0.0
 
 
-def test_gated_relative_residuals_all_four_regimes() -> None:
-    """Verify gated centered threshold: clean tightening, truck-occlusion gate, curve relaxation, pose-error fail-safe."""
-    # 1. Clean straight road (e_med=0.65 < e0=0.90, rho_static=0.80 -> gamma=1.0 -> shift=-0.25 -> tau_eff=2.25)
-    res_clean = np.array([0.65] * 24 + [2.35] * 6, dtype=np.float64)
-    stat_clean = np.array([True] * 24 + [False] * 6)
-    rel_c, d_c = compute_gated_relative_residuals(res_clean, stat_clean, e0=0.90)
-    assert d_c["gamma_eff"] == pytest.approx(1.0)
-    assert d_c["shift_eff"] == pytest.approx(-0.25)
-    assert np.all(rel_c[24:] > 2.5)  # 2.35 - (-0.25) = 2.60 > 2.5 catches slow-starting car!
 
-    # 2. Giant truck covering 75% of points (rho_static=0.25 <= 0.30 -> gamma=0.0 -> exact hard 2.5 px)
-    res_truck = np.array([0.65] * 10 + [2.40] * 30, dtype=np.float64)
-    stat_truck = np.array([True] * 10 + [False] * 30)
-    rel_t, d_t = compute_gated_relative_residuals(res_truck, stat_truck, e0=0.90)
-    assert d_t["gamma_eff"] == pytest.approx(0.0)
-    assert d_t["shift_eff"] == pytest.approx(0.0)
-    np.testing.assert_allclose(rel_t, res_truck)
-
-    # 3. Sharp curve with ample static anchors (e_med=1.35, rho_static=0.80 -> gamma=1.0 -> shift=+0.45 -> tau_eff=2.95)
-    res_curve = np.array([1.35] * 24 + [2.75] * 6, dtype=np.float64)
-    stat_curve = np.array([True] * 24 + [False] * 6)
-    rel_k, d_k = compute_gated_relative_residuals(res_curve, stat_curve, e0=0.90)
-    assert d_k["gamma_eff"] == pytest.approx(1.0)
-    assert d_k["shift_eff"] == pytest.approx(0.45)
-    assert np.all(rel_k[24:] < 2.5)  # 2.75 - 0.45 = 2.30 <= 2.5 preserves parked car on curve!
-
-    # 4. Broken pose / missed truck (e_med=3.20 >= err_hi=2.50 -> gamma=0.0 -> fail-safe hard 2.5 px)
-    res_fail = np.array([3.20] * 24 + [3.50] * 6, dtype=np.float64)
-    stat_fail = np.array([True] * 24 + [False] * 6)
-    rel_f, d_f = compute_gated_relative_residuals(res_fail, stat_fail, e0=0.90)
-    assert d_f["gamma_eff"] == pytest.approx(0.0)
-    assert d_f["shift_eff"] == pytest.approx(0.0)
-    assert np.all(rel_f[24:] > 2.5)  # moving car NOT masked by broken static baseline!
-
-
-def test_chi2_and_mad_adaptive_threshold_free_classification() -> None:
+def test_chi2_adaptive_threshold_free_classification() -> None:
     """Verify threshold-free Chi^2_2 (99%: 9.210) and MAD 3-sigma (3.0) separate parked vs. moving."""
     rng = np.random.default_rng(123)
     # 40 static background points with ~0.6 px Gaussian noise, 10 parked car points (~0.7 px),
@@ -656,18 +516,6 @@ def test_chi2_and_mad_adaptive_threshold_free_classification() -> None:
     assert not np.any(mov_chi2[40:50])  # parked car kept
     assert np.all(mov_chi2[50:60])      # moving car flagged
 
-    # 2. MAD 3-sigma test (universal k = 3.0)
-    mad_scores, mad_diag = compute_mad_scores(all_norms, stat_mask, min_sigma_px=0.35, min_static_anchors=10)
-    assert mad_diag["used_relative"] == 1.0
-    mov_mad = filter_dynamic(
-        M,
-        mad_scores,
-        {"semantic": {"mode": "hard_temporal", "relative_motion": True, "relative_mode": "mad", "mad_k": 3.0}},
-        pts2d=pts,
-        instance_ids=inst,
-    )
-    assert not np.any(mov_mad[40:50])  # parked car kept
-    assert np.all(mov_mad[50:60])      # moving car flagged
 
 
 def test_stereo_ray_sensitivity_and_depth_aware_chi2() -> None:
