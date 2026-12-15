@@ -77,39 +77,40 @@ VisualOdometryWithStereoCamera/
 
 ## Quick Start
 
-### 1. Environment Setup
+### 1. Environment Setup (with `uv`)
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+uv sync
 ```
+
+> Uses Python `3.12` (`.python-version`) and locked dependencies in `uv.lock`, including PyTorch CUDA 11.8 (`cu118`) from `pyproject.toml`.
+> Legacy `pip install -r requirements.txt` is still kept for reference.
 
 Place KITTI Odometry stereo sequences under `data/sequences/<seq>/` (`image_0/`, `image_1/`, `calib.txt`, `times.txt`) and ground-truth poses at `data/sequences/<seq>.txt` (`00.txt..10.txt`).
 
 ### 2. Launch Interactive Streamlit Demo
 
 ```powershell
-streamlit run app.py
+uv run streamlit run app.py
 ```
 
 ### 3. Run Single Sequence via CLI
 
 ```powershell
 # M1: Geometric-only baseline
-python main.py --config configs/baseline.yaml --seq data/sequences/09 --out experiments/m1_09
+uv run python main.py --config configs/baseline.yaml --seq data/sequences/09 --out experiments/m1_09
 
 # M2-mask: Blind mask-only replay (DS-SLAM / DynaSLAM style)
-python main.py --config configs/mask_only.yaml --seq data/sequences/09 --out experiments/m2_mask_09
+uv run python main.py --config configs/mask_only.yaml --seq data/sequences/09 --out experiments/m2_mask_09
 
 # M2: Selective 3-frame temporal hard filter (retains parked cars)
-python main.py --config configs/hard_temporal.yaml --seq data/sequences/09 --out experiments/m2_09
+uv run python main.py --config configs/hard_temporal.yaml --seq data/sequences/09 --out experiments/m2_09
 
 # M2b: Adaptive soft-weighting in BA
-python main.py --config configs/soft_weight.yaml --seq data/sequences/09 --out experiments/m2b_09
+uv run python main.py --config configs/soft_weight.yaml --seq data/sequences/09 --out experiments/m2b_09
 
 # M3: Full Hybrid BA (soft weighting + 6-DoF ICP motion comp + saliency + depth prior)
-python main.py --config configs/motion_comp.yaml --seq data/sequences/09 --out experiments/m3_09
+uv run python main.py --config configs/motion_comp.yaml --seq data/sequences/09 --out experiments/m3_09
 ```
 
 Useful optional flags: `--frames 0:500`, `--offline-masks data/masks/09`, `--no-compensation`, `--seed 42`, `--dry-run`.

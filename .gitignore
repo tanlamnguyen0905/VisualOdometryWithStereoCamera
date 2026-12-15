@@ -31,3 +31,12 @@ weights/
 .idea/
 .DS_Store
 Thumbs.db
+
+knowledges/
+
+*.png
+*docx
+*pptx
+presentation/
+experiments/
+.agents/

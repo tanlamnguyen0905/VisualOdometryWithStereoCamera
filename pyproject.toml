@@ -1,0 +1,45 @@
+[project]
+name = "visual-odometry-with-stereo-camera"
+version = "0.1.0"
+description = "Instance-Aware Semantic Robust Stereo Visual Odometry in Dynamic Environments"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch==2.7.1",
+    "torchvision==0.22.1",
+    "numpy>=1.26.0",
+    "scipy==1.18.1",
+    "opencv-python>=4.9.0",
+    "matplotlib>=3.8.0",
+    "PyYAML>=6.0.1",
+    "streamlit>=1.35.0",
+    "plotly>=5.22.0",
+    "pandas>=2.2.0",
+    "ultralytics>=8.2.0",
+    "dill>=0.3.8",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.uv]
+package = false
+
+[[tool.uv.index]]
+name = "pytorch-cu118"
+url = "https://download.pytorch.org/whl/cu118"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu118", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
+]
+torchvision = [
+    { index = "pytorch-cu118", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
+]
