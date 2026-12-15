@@ -149,215 +149,6 @@ def compute_stereo_ray_sensitivity(
     return out
 
 
-def compute_relative_residuals(
-    residuals: np.ndarray,
-    static_inlier_mask: np.ndarray,
-    has_t2: Optional[np.ndarray] = None,
-    e_base_cap: float = 2.0,
-    min_static_anchors: int = 10,
-) -> tuple[np.ndarray, dict[str, float]]:
-    """Subtract clamped window-matched static-inlier median baseline from residuals.
-
-    Separates 2-frame (`t-1 -> t`) and 3-frame (`t-2 -> t`) temporal windows when estimating the
-    background ego-pose noise floor `e_base^(w)`, clamps `e_base^(w) <= e_base_cap` so a fallback
-    pose cannot mask real moving vehicles, and falls back to `0.0` if fewer than
-    `min_static_anchors` finite static inliers exist.
-
-    Args:
-        residuals: `(N,)` raw pixel reprojection residuals `e_i` (`inf` for invalid projections).
-        static_inlier_mask: `(N,)` bool mask marking correspondences outside `M` that were accepted
-            as RANSAC inliers of the static-anchor pose `T_rel_init`.
-        has_t2: Optional `(N,)` bool mask (`True` for 3-frame residuals, `False` for 2-frame).
-        e_base_cap: Maximum allowed baseline subtraction `e_max` in pixels (`default = 2.0`).
-        min_static_anchors: Minimum finite static inliers required to activate baseline subtraction
-            (`default = 10`).
-
-    Returns:
-        Tuple `(rel_residuals, diag)` where `rel_residuals` is `(N,)` float64 `max(0, e_i - e_base)`
-        (preserving `inf`) and `diag` contains `e_base_2f`, `e_base_3f`, `e_base_eff`,
-        `n_static_2f`, `n_static_3f`, and `used_relative`.
-    """
-    res = np.asarray(residuals, dtype=np.float64).reshape(-1)
-    n = len(res)
-    if n == 0:
-        return np.empty((0,), dtype=np.float64), {
-            "e_base_2f": 0.0,
-            "e_base_3f": 0.0,
-            "e_base_eff": 0.0,
-            "n_static_2f": 0.0,
-            "n_static_3f": 0.0,
-            "used_relative": 0.0,
-        }
-
-    stat = np.asarray(static_inlier_mask, dtype=bool).reshape(-1)
-    if len(stat) != n:
-        raise ValueError(f"static_inlier_mask length {len(stat)} != residuals length {n}")
-
-    if has_t2 is None:
-        t2 = np.zeros(n, dtype=bool)
-    else:
-        t2 = np.asarray(has_t2, dtype=bool).reshape(-1)
-        if len(t2) != n:
-            raise ValueError(f"has_t2 length {len(t2)} != residuals length {n}")
-
-    cap = max(0.0, float(e_base_cap))
-    n_min = max(1, int(min_static_anchors))
-
-    finite = np.isfinite(res)
-    stat_finite = stat & finite
-    s2_vals = res[stat_finite & (~t2)]
-    s3_vals = res[stat_finite & t2]
-    all_vals = res[stat_finite]
-
-    if len(all_vals) >= n_min:
-        global_base = min(float(np.median(all_vals)), cap)
-        used_rel = 1.0
-    else:
-        global_base = 0.0
-        used_rel = 0.0
-
-    e_base_2f = min(float(np.median(s2_vals)), cap) if len(s2_vals) >= n_min else global_base
-    e_base_3f = min(float(np.median(s3_vals)), cap) if len(s3_vals) >= n_min else global_base
-
-    rel = res.copy()
-    m2 = finite & (~t2)
-    m3 = finite & t2
-    if np.any(m2):
-        rel[m2] = np.maximum(0.0, res[m2] - e_base_2f)
-    if np.any(m3):
-        rel[m3] = np.maximum(0.0, res[m3] - e_base_3f)
-
-    n_fin = int(np.sum(finite))
-    if n_fin > 0:
-        n_f2 = int(np.sum(m2))
-        n_f3 = int(np.sum(m3))
-        e_base_eff = (n_f2 * e_base_2f + n_f3 * e_base_3f) / float(n_fin)
-    else:
-        e_base_eff = 0.0
-
-    return rel, {
-        "e_base_2f": float(e_base_2f),
-        "e_base_3f": float(e_base_3f),
-        "e_base_eff": float(e_base_eff),
-        "n_static_2f": float(len(s2_vals)),
-        "n_static_3f": float(len(s3_vals)),
-        "used_relative": float(used_rel),
-    }
-
-
-def compute_gated_relative_residuals(
-    residuals: np.ndarray,
-    static_inlier_mask: np.ndarray,
-    has_t2: Optional[np.ndarray] = None,
-    e0: float = 0.90,
-    rho_lo: float = 0.30,
-    rho_hi: float = 0.55,
-    err_lo: float = 1.50,
-    err_hi: float = 2.50,
-    shift_min: float = -0.50,
-    shift_max: float = 0.70,
-    min_static_anchors: int = 10,
-) -> tuple[np.ndarray, dict[str, float]]:
-    """Reliability-gated, noise-floor-centered residual adjustment.
-
-    Computes a smooth reliability weight `gamma = gamma_ratio(rho_static) * gamma_err(e_med) in [0, 1]`
-    so that:
-      - When a large truck covers most of the frame (`rho_static <= rho_lo`) OR the static-anchor
-        pose fails (`e_med >= err_hi`), `gamma -> 0` and the effective threshold smoothly falls back
-        to the hard safety threshold `tau_motion` (e.g. `2.5 px`) with zero discontinuity.
-      - On clean straight frames (`e_med < e0`, high `rho_static`), the effective threshold tightens
-        down to `tau_motion + shift_min` (e.g. `2.0 px`) to catch slow-starting vehicles at intersections.
-      - On sharp curves with ample static anchors (`e_med > e0`), the threshold relaxes smoothly up
-        to `tau_motion + shift_max` (e.g. `3.2 px`) to preserve parked cars.
-
-    Mathematically, `max(0, e_i - delta_shift) > tau_motion` is exact-equivalent to
-    `e_i > tau_motion + delta_shift` for both positive and negative `delta_shift`.
-    """
-    res = np.asarray(residuals, dtype=np.float64).reshape(-1)
-    n = len(res)
-    if n == 0:
-        return np.empty((0,), dtype=np.float64), {
-            "e_base_2f": 0.0,
-            "e_base_3f": 0.0,
-            "e_base_eff": 0.0,
-            "gamma_eff": 0.0,
-            "rho_static": 0.0,
-            "shift_eff": 0.0,
-            "used_relative": 0.0,
-        }
-
-    stat = np.asarray(static_inlier_mask, dtype=bool).reshape(-1)
-    if len(stat) != n:
-        raise ValueError(f"static_inlier_mask length {len(stat)} != residuals length {n}")
-
-    if has_t2 is None:
-        t2 = np.zeros(n, dtype=bool)
-    else:
-        t2 = np.asarray(has_t2, dtype=bool).reshape(-1)
-        if len(t2) != n:
-            raise ValueError(f"has_t2 length {len(t2)} != residuals length {n}")
-
-    n_min = max(1, int(min_static_anchors))
-    finite = np.isfinite(res)
-    n_fin = int(np.sum(finite))
-    stat_finite = stat & finite
-    s2_vals = res[stat_finite & (~t2)]
-    s3_vals = res[stat_finite & t2]
-    all_vals = res[stat_finite]
-
-    rho_static = float(len(all_vals)) / float(max(1, n_fin))
-    rho_span = max(1e-6, float(rho_hi) - float(rho_lo))
-    gamma_ratio = float(np.clip((rho_static - float(rho_lo)) / rho_span, 0.0, 1.0))
-
-    if len(all_vals) >= n_min:
-        med_global = float(np.median(all_vals))
-        used_rel = 1.0
-    else:
-        med_global = 0.0
-        gamma_ratio = 0.0
-        used_rel = 0.0
-
-    med_2f = float(np.median(s2_vals)) if len(s2_vals) >= n_min else med_global
-    med_3f = float(np.median(s3_vals)) if len(s3_vals) >= n_min else med_global
-
-    err_span = max(1e-6, float(err_hi) - float(err_lo))
-    gamma_err_2f = float(np.clip((float(err_hi) - med_2f) / err_span, 0.0, 1.0))
-    gamma_err_3f = float(np.clip((float(err_hi) - med_3f) / err_span, 0.0, 1.0))
-
-    gamma_2f = gamma_ratio * gamma_err_2f
-    gamma_3f = gamma_ratio * gamma_err_3f
-
-    shift_2f = gamma_2f * float(np.clip(med_2f - float(e0), float(shift_min), float(shift_max)))
-    shift_3f = gamma_3f * float(np.clip(med_3f - float(e0), float(shift_min), float(shift_max)))
-
-    rel = res.copy()
-    m2 = finite & (~t2)
-    m3 = finite & t2
-    if np.any(m2):
-        rel[m2] = np.maximum(0.0, res[m2] - shift_2f)
-    if np.any(m3):
-        rel[m3] = np.maximum(0.0, res[m3] - shift_3f)
-
-    if n_fin > 0:
-        n_f2 = int(np.sum(m2))
-        n_f3 = int(np.sum(m3))
-        e_base_eff = (n_f2 * med_2f + n_f3 * med_3f) / float(n_fin)
-        gamma_eff = (n_f2 * gamma_2f + n_f3 * gamma_3f) / float(n_fin)
-        shift_eff = (n_f2 * shift_2f + n_f3 * shift_3f) / float(n_fin)
-    else:
-        e_base_eff = 0.0
-        gamma_eff = 0.0
-        shift_eff = 0.0
-
-    return rel, {
-        "e_base_2f": float(med_2f),
-        "e_base_3f": float(med_3f),
-        "e_base_eff": float(e_base_eff),
-        "gamma_eff": float(gamma_eff),
-        "rho_static": float(rho_static),
-        "shift_eff": float(shift_eff),
-        "used_relative": float(used_rel),
-    }
 
 
 def _fit_robust_cov2d(
@@ -366,10 +157,13 @@ def _fit_robust_cov2d(
     trim_quantile: float = 0.90,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Estimate robust 2-D mean and regularized covariance matrix from static residual vectors."""
-    mu = np.median(vecs, axis=0)
-    centered = vecs - mu
+    arr = np.asarray(vecs, dtype=np.float64).reshape(-1, 2)
+    if len(arr) == 0:
+        raise ValueError("_fit_robust_cov2d requires at least one 2-D residual vector")
+    mu = np.median(arr, axis=0)
+    centered = arr - mu
     norms = np.linalg.norm(centered, axis=1)
-    if len(vecs) >= 6 and 0.0 < trim_quantile < 1.0:
+    if len(arr) >= 6 and 0.0 < trim_quantile < 1.0:
         cutoff = float(np.quantile(norms, trim_quantile))
         kept = centered[norms <= cutoff]
         if len(kept) >= 4:
@@ -546,80 +340,49 @@ def compute_chi2_scores(
     }
 
 
-def compute_mad_scores(
-    residuals: np.ndarray,
-    static_inlier_mask: np.ndarray,
-    has_t2: Optional[np.ndarray] = None,
-    min_sigma_px: float = 0.35,
-    min_static_anchors: int = 10,
-) -> tuple[np.ndarray, dict[str, float]]:
-    """Compute dimensionless robust MAD Z-scores without a fixed pixel threshold.
 
-    Per temporal window `w in {2, 3}` on static RANSAC inliers:
-        `m^(w) = median(e_static)`, `sigma^(w) = max(1.4826 * MAD(e_static), min_sigma_px)`
-        `z_i = max(0, e_i - m^(w)) / sigma^(w)`
-    Compare against the universal statistical 3-sigma threshold (`z_i > 3.0`).
-    """
-    res = np.asarray(residuals, dtype=np.float64).reshape(-1)
-    n = len(res)
-    if n == 0:
-        return np.empty((0,), dtype=np.float64), {"e_base_eff": 0.0, "sigma_eff": 0.0, "used_relative": 0.0}
 
-    stat = np.asarray(static_inlier_mask, dtype=bool).reshape(-1)
-    if len(stat) != n:
-        raise ValueError(f"static_inlier_mask length {len(stat)} != residuals length {n}")
+def _apply_moving_dilation_halo(
+    is_moving: np.ndarray,
+    pts: np.ndarray,
+    mask_shape: tuple[int, int],
+    moving_dilation: int,
+    instance_ids: Optional[np.ndarray],
+    kp_inst: Optional[np.ndarray],
+    core_map: Optional[np.ndarray],
+    moving_inst_ids: Sequence[int],
+    static_inst_ids: Sequence[int],
+) -> np.ndarray:
+    """Dilate confirmed moving objects to sweep silhouette boundary bleed while protecting static cores."""
+    h, w = mask_shape[:2]
+    M_mov_pix = np.zeros((h, w), dtype=bool)
+    has_inst_map = instance_ids is not None and np.asarray(instance_ids).shape == (h, w)
+    if has_inst_map and kp_inst is not None:
+        inst_map = np.asarray(instance_ids)
+        if moving_inst_ids:
+            M_mov_pix |= np.isin(inst_map, moving_inst_ids)
+        uninst_mov = is_moving & (kp_inst <= 0)
+        if np.any(uninst_mov):
+            mp = pts[uninst_mov]
+            u = np.clip(np.round(mp[:, 0]).astype(np.int64), 0, w - 1)
+            v = np.clip(np.round(mp[:, 1]).astype(np.int64), 0, h - 1)
+            M_mov_pix[v, u] = True
+    elif np.any(is_moving):
+        mp = pts[is_moving]
+        u = np.clip(np.round(mp[:, 0]).astype(np.int64), 0, w - 1)
+        v = np.clip(np.round(mp[:, 1]).astype(np.int64), 0, h - 1)
+        M_mov_pix[v, u] = True
 
-    if has_t2 is None:
-        t2 = np.zeros(n, dtype=bool)
-    else:
-        t2 = np.asarray(has_t2, dtype=bool).reshape(-1)
-        if len(t2) != n:
-            raise ValueError(f"has_t2 length {len(t2)} != residuals length {n}")
+    if not np.any(M_mov_pix):
+        return is_moving
 
-    n_min = max(4, int(min_static_anchors))
-    sig_floor = max(1e-3, float(min_sigma_px))
-    finite = np.isfinite(res)
-    stat_fin = stat & finite
-    s2 = res[stat_fin & (~t2)]
-    s3 = res[stat_fin & t2]
-    all_s = res[stat_fin]
-
-    def _med_sig(vals: np.ndarray) -> tuple[float, float]:
-        med = float(np.median(vals))
-        mad = float(np.median(np.abs(vals - med)))
-        return med, max(1.4826 * mad, sig_floor)
-
-    if len(all_s) >= n_min:
-        med_g, sig_g = _med_sig(all_s)
-        used_rel = 1.0
-    else:
-        med_g, sig_g = 0.0, 1.0
-        used_rel = 0.0
-
-    med_2, sig_2 = _med_sig(s2) if len(s2) >= n_min else (med_g, sig_g)
-    med_3, sig_3 = _med_sig(s3) if len(s3) >= n_min else (med_g, sig_g)
-
-    scores = np.full(n, np.inf, dtype=np.float64)
-    m2 = finite & (~t2)
-    m3 = finite & t2
-    if np.any(m2):
-        scores[m2] = np.maximum(0.0, res[m2] - med_2) / sig_2
-    if np.any(m3):
-        scores[m3] = np.maximum(0.0, res[m3] - med_3) / sig_3
-
-    n_fin = int(np.sum(finite))
-    if n_fin > 0:
-        n_f2, n_f3 = int(np.sum(m2)), int(np.sum(m3))
-        med_eff = (n_f2 * med_2 + n_f3 * med_3) / float(n_fin)
-        sig_eff = (n_f2 * sig_2 + n_f3 * sig_3) / float(n_fin)
-    else:
-        med_eff, sig_eff = 0.0, 0.0
-
-    return scores, {
-        "e_base_eff": float(med_eff),
-        "sigma_eff": float(sig_eff),
-        "used_relative": float(used_rel),
-    }
+    M_mov_dil = dilate_mask(M_mov_pix.astype(np.uint8), moving_dilation).astype(bool)
+    if static_inst_ids and has_inst_map:
+        inst_map = np.asarray(instance_ids)
+        prot_core = core_map if core_map is not None else erode_instance_map(inst_map, max(1, moving_dilation // 2))
+        M_mov_dil &= ~np.isin(prot_core, static_inst_ids)
+    in_halo = sample_at(M_mov_dil, pts, fill_value=False).astype(bool)
+    return is_moving | in_halo
 
 
 def filter_dynamic(
@@ -665,8 +428,6 @@ def filter_dynamic(
     moving_dilation = max(0, int(sem.get("moving_dilation", 0) or 0))
     if rel_enabled and rel_mode == "chi2":
         tau_motion = float(sem.get("chi2_thresh", 9.210))
-    elif rel_enabled and rel_mode == "mad":
-        tau_motion = float(sem.get("mad_k", 3.0))
     elif rel_enabled and sem.get("tau_delta") is not None:
         tau_motion = float(sem["tau_delta"])
     else:
@@ -784,32 +545,17 @@ def filter_dynamic(
 
     # Asymmetric morphology Step 2: dilate confirmed moving objects to sweep silhouette boundary bleed
     if moving_dilation > 0 and M_bool.ndim == 2:
-        h, w = M_bool.shape[:2]
-        M_mov_pix = np.zeros((h, w), dtype=bool)
-        if instance_ids is not None and np.asarray(instance_ids).shape == (h, w) and kp_inst is not None:
-            inst_map = np.asarray(instance_ids)
-            if moving_inst_ids:
-                M_mov_pix |= np.isin(inst_map, moving_inst_ids)
-            uninst_mov = is_moving & (kp_inst <= 0)
-            if np.any(uninst_mov):
-                mp = pts[uninst_mov]
-                u = np.clip(np.round(mp[:, 0]).astype(np.int64), 0, w - 1)
-                v = np.clip(np.round(mp[:, 1]).astype(np.int64), 0, h - 1)
-                M_mov_pix[v, u] = True
-        elif np.any(is_moving):
-            mp = pts[is_moving]
-            u = np.clip(np.round(mp[:, 0]).astype(np.int64), 0, w - 1)
-            v = np.clip(np.round(mp[:, 1]).astype(np.int64), 0, h - 1)
-            M_mov_pix[v, u] = True
-
-        if np.any(M_mov_pix):
-            M_mov_dil = dilate_mask(M_mov_pix.astype(np.uint8), moving_dilation).astype(bool)
-            if static_inst_ids and instance_ids is not None and np.asarray(instance_ids).shape == (h, w):
-                inst_map = np.asarray(instance_ids)
-                prot_core = core_map if core_map is not None else erode_instance_map(inst_map, max(1, moving_dilation // 2))
-                M_mov_dil &= ~np.isin(prot_core, static_inst_ids)
-            in_halo = sample_at(M_mov_dil, pts, fill_value=False).astype(bool)
-            is_moving = is_moving | in_halo
+        is_moving = _apply_moving_dilation_halo(
+            is_moving=is_moving,
+            pts=pts,
+            mask_shape=M_bool.shape[:2],
+            moving_dilation=moving_dilation,
+            instance_ids=instance_ids,
+            kp_inst=kp_inst,
+            core_map=core_map,
+            moving_inst_ids=moving_inst_ids,
+            static_inst_ids=static_inst_ids,
+        )
 
     return is_moving
 
@@ -921,7 +667,7 @@ def filter_dynamic_stateful(
     if prior_log_odds is not None:
         prior_lo = np.asarray(prior_log_odds, dtype=np.float64).reshape(-1)
         if len(prior_lo) != n:
-            prior_lo = None
+            raise ValueError(f"prior_log_odds length {len(prior_lo)} != pts2d length {n}")
 
     on_dynamic = sample_at(M_bool, pts, fill_value=False).astype(bool)
     if mode == "mask_only" or tau_motion <= 0.0:
@@ -1032,32 +778,17 @@ def filter_dynamic_stateful(
 
     # Gate 1 only: dilate confirmed moving objects to sweep silhouette boundary bleed (Gate 2 untouched!)
     if moving_dilation > 0 and M_bool.ndim == 2:
-        h, w = M_bool.shape[:2]
-        M_mov_pix = np.zeros((h, w), dtype=bool)
-        if instance_ids is not None and np.asarray(instance_ids).shape == (h, w) and kp_inst is not None:
-            inst_map = np.asarray(instance_ids)
-            if moving_inst_ids:
-                M_mov_pix |= np.isin(inst_map, moving_inst_ids)
-            uninst_mov = is_moving & (kp_inst <= 0)
-            if np.any(uninst_mov):
-                mp = pts[uninst_mov]
-                u = np.clip(np.round(mp[:, 0]).astype(np.int64), 0, w - 1)
-                v = np.clip(np.round(mp[:, 1]).astype(np.int64), 0, h - 1)
-                M_mov_pix[v, u] = True
-        elif np.any(is_moving):
-            mp = pts[is_moving]
-            u = np.clip(np.round(mp[:, 0]).astype(np.int64), 0, w - 1)
-            v = np.clip(np.round(mp[:, 1]).astype(np.int64), 0, h - 1)
-            M_mov_pix[v, u] = True
-
-        if np.any(M_mov_pix):
-            M_mov_dil = dilate_mask(M_mov_pix.astype(np.uint8), moving_dilation).astype(bool)
-            if static_inst_ids and instance_ids is not None and np.asarray(instance_ids).shape == (h, w):
-                inst_map = np.asarray(instance_ids)
-                prot_core = core_map if core_map is not None else erode_instance_map(inst_map, max(1, moving_dilation // 2))
-                M_mov_dil &= ~np.isin(prot_core, static_inst_ids)
-            in_halo = sample_at(M_mov_dil, pts, fill_value=False).astype(bool)
-            is_moving = is_moving | in_halo
+        is_moving = _apply_moving_dilation_halo(
+            is_moving=is_moving,
+            pts=pts,
+            mask_shape=M_bool.shape[:2],
+            moving_dilation=moving_dilation,
+            instance_ids=instance_ids,
+            kp_inst=kp_inst,
+            core_map=core_map,
+            moving_inst_ids=moving_inst_ids,
+            static_inst_ids=static_inst_ids,
+        )
 
     return DynamicFilterOutput(
         is_moving=is_moving,

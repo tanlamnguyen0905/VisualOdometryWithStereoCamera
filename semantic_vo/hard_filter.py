@@ -1,7 +1,7 @@
 """Selective and mask-only hard feature filtering for Dynamic Stereo VO.
 
 Modes (`semantic.mode` in YAML):
-    - `mask_only` (`M2-mask`, DS-SLAM / DynaSLAM replay): drops EVERY keypoint where `M(x, y) == 1`.
+    - `mask_only` (`M2-mask`): drops EVERY keypoint where `M(x, y) == 1`.
     - `hard_temporal` (`M2`, Selective Temporal-Aware): drops a keypoint **iff** `M(x, y) == 1`
       AND `is_moving == True`, retaining 100% of static parked-car keypoints.
 """
