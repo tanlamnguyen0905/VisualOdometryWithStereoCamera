@@ -1,10 +1,10 @@
 """Semantic Saliency Sampling for uniform static keypoint distribution.
 
-Implements 
-    rho(x, y) = alpha * (1 - P_dyn(x, y)) + beta * ||grad I(x, y)||
-
-Enforces uniform spatial coverage on static structures (Road, Building, Pole) and suppresses
-dense keypoint clusters on dynamic vehicles to improve Hessian conditioning.
+Implements:
+    rho(x, y) = (alpha * (1 - P_dyn(x, y)) + beta * ||grad I(x, y)||) / (alpha + beta)
+with smooth dynamic attenuation `(1 - 0.85 * P_dyn^2)` and saliency-proportional
+grid-stratified Euclidean NMS to enforce uniform coverage on static structures
+while suppressing dense keypoint clusters on dynamic vehicles.
 """
 
 from __future__ import annotations
@@ -57,7 +57,12 @@ def rho(
     grad: np.ndarray,
     cfg: Mapping[str, Any],
 ) -> np.ndarray:
-    """Compute normalized semantic saliency density map `ρ(x, y) = α(1 - P_dyn) + β‖∇I‖`.
+    """Compute semantic saliency density map `ρ(x, y) ∈ [0, 1]`.
+
+    Normalizes by `alpha + beta` (instead of per-frame min-max stretching) so static
+    regions retain their `alpha / (alpha + beta)` baseline even on frames with no dynamic
+    objects, and applies smooth quadratic suppression `(1 - 0.85 * P_dyn^2)` without
+    discontinuous threshold cliffs.
 
     Args:
         P_dyn: Per-pixel dynamic probability map of shape `(H, W)` in `[0, 1]`, or None (treated as 0).
@@ -65,7 +70,7 @@ def rho(
         cfg: Configuration dictionary containing `saliency: {alpha, beta}` (or flat keys).
 
     Returns:
-        Float32 saliency map `ρ(x, y)` of shape `(H, W)` normalized to `[0.0, 1.0]`.
+        Float32 saliency map `ρ(x, y)` of shape `(H, W)` bounded in `[0.0, 1.0]`.
 
     Raises:
         ValueError: If `P_dyn` and `grad` shapes do not match.
@@ -74,27 +79,24 @@ def rho(
     h, w = grad_map.shape[:2]
 
     sal_cfg = cfg.get("saliency", cfg) if isinstance(cfg, Mapping) else {}
-    alpha = np.float32(sal_cfg.get("alpha", 0.7))
-    beta = np.float32(sal_cfg.get("beta", 0.3))
+    alpha = np.float32(max(0.0, float(sal_cfg.get("alpha", 0.7))))
+    beta = np.float32(max(0.0, float(sal_cfg.get("beta", 0.3))))
+    denom = np.float32(max(float(alpha + beta), 1e-6))
+    grad_clamped = np.clip(grad_map, np.float32(0.0), np.float32(1.0))
 
     if P_dyn is None:
-        raw_rho = alpha + beta * np.clip(grad_map, 0.0, 1.0)
+        raw_rho = (alpha + beta * grad_clamped) / denom
     else:
         p_dyn_map = np.asarray(P_dyn, dtype=np.float32)
         if p_dyn_map.shape != (h, w):
             raise ValueError(f"P_dyn shape {p_dyn_map.shape} does not match grad shape {(h, w)}")
-        p_clamped = np.clip(p_dyn_map, 0.0, 1.0)
-        raw_rho = (alpha * (np.float32(1.0) - p_clamped)) + (beta * np.clip(grad_map, 0.0, 1.0))
-        # Suppress high-confidence dynamic regions strongly so static regions get uniform budget
-        raw_rho[p_clamped > 0.75] *= np.float32(0.15)
+        p_clamped = np.clip(p_dyn_map, np.float32(0.0), np.float32(1.0))
+        raw_rho = (alpha * (np.float32(1.0) - p_clamped) + beta * grad_clamped) / denom
+        # Smooth quadratic attenuation suppresses high-confidence dynamic regions without a hard cliff
+        raw_rho *= np.float32(1.0) - np.float32(0.85) * (p_clamped * p_clamped)
 
-    min_v = float(raw_rho.min()) if raw_rho.size else 0.0
-    max_v = float(raw_rho.max()) if raw_rho.size else 0.0
-    if max_v - min_v > 1e-6:
-        raw_rho -= np.float32(min_v)
-        raw_rho *= np.float32(1.0 / (max_v - min_v))
-        return raw_rho
-    return np.ones((h, w), dtype=np.float32)
+    np.clip(raw_rho, np.float32(0.0), np.float32(1.0), out=raw_rho)
+    return raw_rho
 
 
 def saliency_weighted_nms(
@@ -106,18 +108,19 @@ def saliency_weighted_nms(
     grid_rows: int = 4,
     grid_cols: int = 8,
 ) -> np.ndarray:
-    """Select up to `nfeatures` keypoints via grid-stratified `ρ(x, y)`-weighted NMS.
+    """Select up to `nfeatures` keypoints via saliency-proportional grid-stratified Euclidean NMS.
 
-    Divides the image into `grid_rows x grid_cols` cells and allocates quota proportional to each
-    cell's mean static saliency, enforcing uniform spatial coverage across static regions (e.g.
-    highway road/buildings) rather than letting a high-contrast vehicle cluster monopolize keypoints.
+    Divides the image into `grid_rows x grid_cols` cells, allocates Pass-1 quota proportional to
+    each cell's squared mean static saliency (so vehicle-occluded cells receive minimal budget
+    while static cells receive higher quota), and enforces exact Euclidean minimum spacing
+    `nms_radius` via a `3x3`-neighborhood spatial hash grid (eliminating bucket-border aliasing).
 
     Args:
         kpts_xy: Candidate keypoint pixel coordinates `(N, 2)` as `(u, v)`.
         scores: Candidate detector response scores `(N,)`.
         saliency_map: `H x W` saliency map `ρ(x, y)` from `rho()`.
         nfeatures: Target maximum number of keypoints to retain.
-        nms_radius: Minimum pixel distance between retained keypoints.
+        nms_radius: Minimum Euclidean pixel distance between retained keypoints.
         grid_rows: Number of vertical spatial cells.
         grid_cols: Number of horizontal spatial cells.
 
@@ -137,8 +140,8 @@ def saliency_weighted_nms(
     max_s = float(np.max(raw_scores)) if len(raw_scores) > 0 else 1.0
     norm_scores = raw_scores / max_s if max_s > 1e-9 else np.ones_like(raw_scores)
 
-    # Combined priority: saliency weight dominates to suppress dynamic car clusters
-    combined = (rho_vals**2) * (0.3 + 0.7 * norm_scores)
+    # Combined priority: saliency suppresses dynamic clusters while preserving detector corner strength on static scenes
+    combined = (rho_vals**2) * (0.15 + 0.85 * norm_scores)
 
     cell_h = max(1.0, h / float(grid_rows))
     cell_w = max(1.0, w / float(grid_cols))
@@ -146,49 +149,100 @@ def saliency_weighted_nms(
     cell_c = np.clip((pts[:, 0] / cell_w).astype(np.int64), 0, grid_cols - 1)
     cell_ids = cell_r * grid_cols + cell_c
 
+    # Allocate Pass-1 cell quotas: uniform on static scenes (including img_r where P_dyn=None),
+    # and proportionally reduced on dynamic-occluded cells (mean rho < 0.50) so freed budget flows to static cells.
     num_cells = grid_rows * grid_cols
-    base_quota = max(1, int(np.ceil(nfeatures / float(num_cells))))
+    r_edges = np.linspace(0, h, grid_rows + 1, dtype=np.int64)
+    c_edges = np.linspace(0, w, grid_cols + 1, dtype=np.int64)
+    cell_means = np.empty(num_cells, dtype=np.float64)
+    for r_i in range(grid_rows):
+        r0, r1 = int(r_edges[r_i]), max(int(r_edges[r_i]) + 1, int(r_edges[r_i + 1]))
+        row_slice = saliency_map[r0:r1]
+        for c_i in range(grid_cols):
+            c0, c1 = int(c_edges[c_i]), max(int(c_edges[c_i]) + 1, int(c_edges[c_i + 1]))
+            cell_means[r_i * grid_cols + c_i] = float(np.mean(row_slice[:, c0:c1]))
 
-    # Single global descending sort + O(1) cell-strided occupancy grid (eliminates 32x np.where + 2D slicing)
+    if float(cell_means.min()) < 0.50:
+        # Dynamic objects present: attenuate occluded cells quadratically, keep static cells uniform
+        cell_weights = np.where(cell_means < 0.50, (cell_means / 0.50) ** 2, 1.0)
+        w_sum = float(np.sum(cell_weights))
+        if w_sum > 1e-9:
+            cell_quotas = [int(np.ceil(nfeatures * (cw / w_sum))) for cw in cell_weights]
+        else:
+            flat_q = max(1, int(np.ceil(nfeatures / float(num_cells))))
+            cell_quotas = [flat_q] * num_cells
+    else:
+        flat_q = max(1, int(np.ceil(nfeatures / float(num_cells))))
+        cell_quotas = [flat_q] * num_cells
+
+    # Exact-radius O(1) pixel-level bytearray NMS: single byte lookup per candidate + C-speed slice stamp per kept point
     r_nms = max(0, int(nms_radius))
-    step = max(1, r_nms)
-    gw = (w // step) + 1
-    gh = (h // step) + 1
-    occ = bytearray(gh * gw)
+    occ = bytearray(h * w)
+    # Precompute circular row spans for Euclidean radius r_nms (dx^2 + dy^2 < r_nms^2)
+    disk_spans: list[tuple[int, int]] = []
+    if r_nms > 0:
+        r2 = r_nms * r_nms
+        for dy in range(-r_nms + 1, r_nms):
+            dx_max = int(np.floor(np.sqrt(max(0, r2 - 1 - dy * dy))))
+            disk_spans.append((dy, dx_max))
+    stamp_cache: dict[int, bytes] = {}
+    for _, dx_max in disk_spans:
+        span_len = 2 * dx_max + 1
+        if span_len not in stamp_cache:
+            stamp_cache[span_len] = b"\x01" * span_len
 
     global_order = np.argsort(-combined)
-    u_g = (u // step).tolist()
-    v_g = (v // step).tolist()
+    u_list = u.tolist()
+    v_list = v.tolist()
     cids = cell_ids.tolist()
     order_list = global_order.tolist()
+
+    def _stamp(px: int, py: int) -> None:
+        for dy, dx_max in disk_spans:
+            ny = py + dy
+            if 0 <= ny < h:
+                x0 = px - dx_max
+                if x0 < 0:
+                    x0 = 0
+                x1 = px + dx_max + 1
+                if x1 > w:
+                    x1 = w
+                span = x1 - x0
+                if span > 0:
+                    off = ny * w + x0
+                    occ[off : off + span] = stamp_cache.get(span) or (b"\x01" * span)
 
     cell_counts = [0] * num_cells
     selected: list[int] = []
     overflow: list[int] = []
 
-    # Pass 1: Grid-uniform selection weighted by saliency
+    # Pass 1: Saliency-proportional grid-stratified selection
     for idx in order_list:
-        cell_key = v_g[idx] * gw + u_g[idx]
-        if occ[cell_key]:
+        px = u_list[idx]
+        py = v_list[idx]
+        if occ[py * w + px]:
             continue
         cid = cids[idx]
-        if cell_counts[cid] < base_quota:
+        if cell_counts[cid] < cell_quotas[cid]:
             selected.append(idx)
-            occ[cell_key] = 1
+            if r_nms > 0:
+                _stamp(px, py)
             cell_counts[cid] += 1
             if len(selected) >= nfeatures:
                 break
         else:
             overflow.append(idx)
 
-    # Pass 2: If total selected < nfeatures, fill remaining slots from pre-sorted overflow
+    # Pass 2: Fill any remaining slots from pre-sorted overflow
     if len(selected) < nfeatures and overflow:
         for idx in overflow:
-            cell_key = v_g[idx] * gw + u_g[idx]
-            if occ[cell_key]:
+            px = u_list[idx]
+            py = v_list[idx]
+            if occ[py * w + px]:
                 continue
             selected.append(idx)
-            occ[cell_key] = 1
+            if r_nms > 0:
+                _stamp(px, py)
             if len(selected) >= nfeatures:
                 break
 

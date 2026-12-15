@@ -74,6 +74,46 @@ def test_saliency_rho_and_spatial_variance_gain() -> None:
     assert sal_var > 1.30 * naive_var
 
 
+def test_saliency_floor_preservation_proportional_quota_and_exact_nms() -> None:
+    """Regression (S1/S2/S4): no min-max floor collapse when P_dyn=0, proportional quotas, and border-exact NMS."""
+    h, w = 120, 240
+    grad = np.zeros((h, w), dtype=np.float32)
+    grad[10, 10] = 1.0  # single bright edge; rest of frame is smooth static road/wall
+    cfg = {"saliency": {"alpha": 0.7, "beta": 0.3}}
+
+    # S1: With P_dyn = 0 everywhere, smooth static pixels must preserve the alpha/(alpha+beta)=0.70 floor
+    sal_static = rho(np.zeros((h, w), dtype=np.float32), grad, cfg)
+    assert float(sal_static[60, 120]) == pytest.approx(0.70, abs=1e-5)
+    assert float(sal_static[10, 10]) == pytest.approx(1.00, abs=1e-5)
+
+    # S4: Two points 0.8 px apart straddling an nms_radius=4 bucket boundary (x=3.6 vs x=4.4) must suppress
+    pts_border = np.array([[3.6, 20.0], [4.4, 20.0], [20.0, 20.0]], dtype=np.float64)
+    scores_border = np.array([10.0, 9.0, 8.0], dtype=np.float64)
+    sel_border = saliency_weighted_nms(pts_border, scores_border, sal_static, nfeatures=10, nms_radius=4)
+    assert len(sel_border) == 2
+    assert 0 in sel_border and 1 not in sel_border and 2 in sel_border
+
+    # S2: Cell covered by dynamic vehicle gets far fewer keypoints than an equally dense static cell
+    p_dyn = np.zeros((h, w), dtype=np.float32)
+    p_dyn[:, :w // 2] = 0.95  # left half dynamic, right half static
+    sal_half = rho(p_dyn, np.full((h, w), 0.5, dtype=np.float32), cfg)
+    rng = np.random.default_rng(11)
+    pts_left = np.column_stack([rng.uniform(5, w // 2 - 5, 150), rng.uniform(5, h - 5, 150)])
+    pts_right = np.column_stack([rng.uniform(w // 2 + 5, w - 5, 150), rng.uniform(5, h - 5, 150)])
+    pts_both = np.vstack([pts_left, pts_right])
+    scores_both = np.ones(300, dtype=np.float64)
+    sel_half = saliency_weighted_nms(pts_both, scores_both, sal_half, nfeatures=60, nms_radius=4)
+    n_left = int(np.sum(sel_half < 150))
+    n_right = int(np.sum(sel_half >= 150))
+    assert n_right > 4 * n_left
+    # Verify exact Euclidean spacing >= 4.0 px across all selected pairs
+    sel_pts = pts_both[sel_half]
+    diffs = sel_pts[:, None, :] - sel_pts[None, :, :]
+    dists = np.hypot(diffs[:, :, 0], diffs[:, :, 1])
+    np.fill_diagonal(dists, np.inf)
+    assert float(dists.min()) >= 4.0 - 1e-6
+
+
 def test_triangulation_accuracy_and_invalid_rejection() -> None:
     """Verify Z = f*B/d matches theoretical depth within 1% and rejects invalid disparities/depths."""
     calib = _make_dummy_calib()
