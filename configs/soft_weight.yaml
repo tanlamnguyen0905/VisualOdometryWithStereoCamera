@@ -16,6 +16,8 @@ saliency:
   enabled: true                # rho(x,y) = alpha*(1 - P_dyn) + beta*||grad I||
   alpha: 0.7
   beta: 0.3
+  minmax_norm: true
+  nms_mode: grid
 
 matcher:
   type: bf
@@ -31,6 +33,7 @@ ransac:
   iters: 1000
   reproj_thresh: 2.0
   confidence: 0.999
+  stereo_ba: true
   protected_classes:             # Active when dense Cityscapes background labels exist; COCO seg uses ~M gating
     - road
     - building

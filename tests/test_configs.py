@@ -106,23 +106,10 @@ def test_unified_package1_package2_flags_locked_in_core_configs() -> None:
     assert m3["motion_comp"]["prefer_core_icp"] is True
 
 
-STEREO_BA_ABLATION_CONFIGS = [
-    "configs/ablations/m1_stereo_ba.yaml",
-    "configs/ablations/m2_mask_stereo_ba.yaml",
-    "configs/ablations/m2_hard_stereo_ba.yaml",
-    "configs/ablations/m2b_soft_stereo_ba.yaml",
-    "configs/ablations/m3_r5_stereo_ba.yaml",
-    "configs/ablations/m3_r6_stereo_consistent.yaml",
-]
-
-
-@pytest.mark.parametrize("cfg_rel_path", STEREO_BA_ABLATION_CONFIGS)
-def test_stereo_ba_ablation_configs_fair_and_valid(cfg_rel_path: str) -> None:
-    """Verify M1..M3 stereo_ba fair-control configs pass schema checks and lock identical non-semantic vars."""
-    path = Path(cfg_rel_path)
-    assert path.exists(), f"Missing stereo_ba config: {path}"
-    cfg = load_config(path)
-    assert cfg.get("_schema_errors") == [], f"Schema errors in {path}: {cfg.get('_schema_errors')}"
+@pytest.mark.parametrize("cfg_rel_path", CORE_CONFIGS)
+def test_core_configs_lock_synchronized_stereo_ba(cfg_rel_path: str) -> None:
+    """Verify all 5 canonical configs lock Stereo Hybrid BA and identical non-semantic settings."""
+    cfg = load_config(Path(cfg_rel_path))
     assert cfg["seed"] == 42
     assert cfg["feature"]["type"] == "orb"
     assert cfg["feature"]["nfeatures"] == 2000
@@ -130,5 +117,35 @@ def test_stereo_ba_ablation_configs_fair_and_valid(cfg_rel_path: str) -> None:
     assert cfg["saliency"]["minmax_norm"] is True
     assert cfg["saliency"]["nms_mode"] == "grid"
     assert cfg["ransac"]["stereo_ba"] is True
+
+
+def test_canonical_m3_locks_r6_stereo_consistent_flags() -> None:
+    """Verify canonical configs/motion_comp.yaml ships with the finalized R6 Stereo-Consistent suite."""
+    m3 = load_config(Path("configs/motion_comp.yaml"))
+    assert m3["ransac"]["stereo_ba"] is True
+    assert m3["ransac"]["stage1_stereo_ba"] is True
+    mc = m3["motion_comp"]
+    assert mc["refine_init_ba"] is True
+    assert mc["stereo_inv_var_icp"] is True
+    assert mc["symmetric_stereo_icp"] is True
+    assert mc["refine_obj_reproj"] is True
+    assert mc["refine_obj_stereo"] is True
+    assert mc["quality_weighted_comp"] is True
+    assert mc["max_obj_translation_m"] == pytest.approx(3.0)
+    assert mc["max_obj_rotation_deg"] == pytest.approx(10.0)
+    assert mc["max_obj_tilt_deg"] == pytest.approx(4.0)
+    assert mc["comp_reproj_gate_px"] == pytest.approx(2.5)
+
+
+def test_validate_stereo_ba_schema_errors() -> None:
+    """Verify validate_config_schema catches invalid stereo_ba and motion_comp flag types."""
+    cfg = load_config(Path("configs/motion_comp.yaml"))
+    cfg["ransac"]["stereo_ba"] = "yes"
+    cfg["ransac"]["stereo_u_r_weight"] = -1.0
+    cfg["motion_comp"]["refine_obj_stereo"] = 123
+    errs = validate_config_schema(cfg)
+    assert any("ransac.stereo_ba" in e for e in errs)
+    assert any("ransac.stereo_u_r_weight" in e for e in errs)
+    assert any("motion_comp.refine_obj_stereo" in e for e in errs)
 
 

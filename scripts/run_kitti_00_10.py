@@ -100,6 +100,8 @@ def enforce_fair_config(raw_cfg: dict, seed: int = 42) -> dict:
             "enabled": True,
             "alpha": 0.7,
             "beta": 0.3,
+            "minmax_norm": True,
+            "nms_mode": "grid",
         }
     )
     cfg.setdefault("matcher", {}).update(
@@ -121,6 +123,7 @@ def enforce_fair_config(raw_cfg: dict, seed: int = 42) -> dict:
             "iters": 1000,
             "reproj_thresh": 2.0,
             "confidence": 0.999,
+            "stereo_ba": True,
         }
     )
     cfg.setdefault("evaluation", {})["align"] = "se3"

@@ -33,33 +33,25 @@ from stereo_vo.dataset import KittiStereoSequence, load_kitti_poses, save_kitti_
 from stereo_vo.pipeline import StereoVOPipeline
 
 PIPELINE_PRESETS: dict[str, tuple[str, str]] = {
-    "M3_R6 — Final Stereo-Consistent Hybrid (Recommended)": (
-        "configs/ablations/m3_r6_stereo_consistent.yaml",
-        "Final method: Stage-1+2 Stereo Hybrid BA (e_uL, e_vL, e_uR) + Symmetric Stereo ICP + Stereo T_obj Refine (Analytic Jacobian) + Unified Chi²-2.",
+    "M3 — Full Stereo-Consistent Hybrid (Recommended)": (
+        "configs/motion_comp.yaml",
+        "Stage-1+2 Stereo Hybrid BA (e_uL, e_vL, e_uR) + Symmetric Stereo ICP + Stereo T_obj Refine (Analytic Jacobian) + Soft-W + Unified Chi²-2.",
     ),
-    "M1_stereo_ba — Fair Stereo BA Baseline (Geometric)": (
-        "configs/ablations/m1_stereo_ba.yaml",
-        "Fair geometric control with Stereo Hybrid BA (e_uL, e_vL, e_uR) + Grid-NMS ORB.",
-    ),
-    "M1 — Legacy Stereo VO Baseline (Mono BA)": (
+    "M1 — Stereo VO Baseline (Geometric + Stereo BA)": (
         "configs/baseline.yaml",
-        "Original Geometric Stereo VO Baseline: ORB + PnP RANSAC + Motion-Only Huber BA.",
+        "Fair geometric baseline: ORB + Grid-NMS + PnP RANSAC + Stereo Motion-Only Huber BA (e_uL, e_vL, e_uR).",
     ),
     "M2-mask — Blind Dynamic Mask (DS-SLAM / DynaSLAM Replay)": (
         "configs/mask_only.yaml",
-        "Blind deletion of all M(x,y)==1 dynamic pixels (cars, pedestrians) regardless of motion state.",
+        "Blind deletion of all M(x,y)==1 dynamic pixels (cars, pedestrians) regardless of motion state + Stereo BA.",
     ),
     "M2 — Selective Temporal Hard Filter (Unified Chi²-2 + Log-Odds)": (
         "configs/hard_temporal.yaml",
-        "Threshold-free Chi²-2 (95%) + Stereo Ray Covariance + Core/Halo Morphology + Log-Odds (keeps parked cars).",
+        "Threshold-free Chi²-2 (95%) + Stereo Ray Covariance + Core/Halo Morphology + Log-Odds (keeps parked cars) + Stereo BA.",
     ),
-    "M2b — Adaptive Soft-Weighting in BA (Diagonal W)": (
+    "M2b — Adaptive Soft-Weighting in Stereo BA (Diagonal W)": (
         "configs/soft_weight.yaml",
-        "Preserves feature count with continuous semantic-confidence weights W in Motion-Only Hybrid BA.",
-    ),
-    "M3 — Legacy Hybrid (Soft-W + Decoupled 6-DoF ICP)": (
-        "configs/motion_comp.yaml",
-        "Original M3: Dual-gate 6-DoF ICP motion compensation + soft-weighted Motion-Only Hybrid BA (Mono BA).",
+        "Preserves feature count with continuous semantic-confidence weights W in Stereo Motion-Only Hybrid BA.",
     ),
 }
 

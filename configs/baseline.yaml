@@ -1,4 +1,4 @@
-# M1: Geometric-Only Baseline (ORB/SuperPoint + Protected RANSAC + Huber BA)
+# M1: Geometric-Only Baseline (ORB + Grid-NMS + Protected RANSAC + Stereo Hybrid BA)
 
 method: M1_baseline
 seed: 42
@@ -17,6 +17,8 @@ saliency:
   enabled: true                # Uniform geometric Grid-NMS (P_dyn=None) for fair comparison
   alpha: 0.7
   beta: 0.3
+  minmax_norm: true
+  nms_mode: grid
 
 matcher:
   type: bf                     # 'bf' | 'flann'
@@ -32,6 +34,7 @@ ransac:
   iters: 1000
   reproj_thresh: 2.0           # px
   confidence: 0.999
+  stereo_ba: true              # Stereo Motion-Only Hybrid BA (e_uL, e_vL, e_uR)
   protected_classes:           # 5-point/PnP protected static classes
     - road
     - building

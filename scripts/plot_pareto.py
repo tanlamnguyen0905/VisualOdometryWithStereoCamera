@@ -27,17 +27,11 @@ import numpy as np
 
 # Consistent color & marker palette per method family
 METHOD_STYLES: dict[str, dict[str, Any]] = {
-    "M1_baseline": {"color": "#7f8c8d", "marker": "o", "label": "M1 (Baseline)"},
-    "M2_mask_only": {"color": "#e74c3c", "marker": "s", "label": "M2-mask (Blind)"},
-    "M2_hard_temporal": {"color": "#f39c12", "marker": "^", "label": "M2 (Selective)"},
+    "M1_baseline": {"color": "#34495e", "marker": "o", "label": "M1 (Baseline)"},
+    "M2_mask_only": {"color": "#c0392b", "marker": "s", "label": "M2-mask (Blind)"},
+    "M2_hard_temporal": {"color": "#d35400", "marker": "^", "label": "M2 (Selective)"},
     "M2b_soft_weight": {"color": "#2980b9", "marker": "D", "label": "M2b (Soft-W)"},
-    "M3_motion_comp": {"color": "#27ae60", "marker": "*", "label": "M3 (Orig ICP)"},
-    "M1_stereo_ba": {"color": "#34495e", "marker": "o", "label": "M1 + Stereo BA"},
-    "M2_mask_stereo_ba": {"color": "#c0392b", "marker": "s", "label": "M2-mask + Stereo BA"},
-    "M2_hard_stereo_ba": {"color": "#d35400", "marker": "^", "label": "M2 + Stereo BA"},
-    "M2b_soft_stereo_ba": {"color": "#2980b9", "marker": "D", "label": "M2b + Stereo BA"},
-    "M3_R5_stereo_ba": {"color": "#16a085", "marker": "P", "label": "M3_R5 + Stereo BA"},
-    "M3_R6_stereo_consistent": {"color": "#1e8449", "marker": "*", "label": "M3_R6 (Final)"},
+    "M3_motion_comp": {"color": "#1e8449", "marker": "*", "label": "M3 (Hybrid ICP)"},
 }
 FALLBACK_COLORS: tuple[str, ...] = ("#8e44ad", "#16a085", "#d35400", "#7f8c8d", "#c0392b")
 
@@ -296,13 +290,10 @@ def plot_summary_from_csv(
 
     order = [
         "M1_baseline",
+        "M2_mask_only",
+        "M2_hard_temporal",
+        "M2b_soft_weight",
         "M3_motion_comp",
-        "M1_stereo_ba",
-        "M2_mask_stereo_ba",
-        "M2_hard_stereo_ba",
-        "M2b_soft_stereo_ba",
-        "M3_R5_stereo_ba",
-        "M3_R6_stereo_consistent",
     ]
     present = [m for m in order if any(r["method"] == m for r in rows)]
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -346,7 +337,7 @@ def plot_summary_from_csv(
     saved.append(p1)
 
     # 2) Dynamic-heavy Seq 07 comparison (ATE, t_err, r_err)
-    seq07_methods = [m for m in present if m != "M1_baseline"]
+    seq07_methods = list(present)
     s07_ate, s07_terr, s07_rerr, s07_lbl, s07_col = [], [], [], [], []
     for i, m in enumerate(seq07_methods):
         mr = next((r for r in rows if r["method"] == m and str(r["sequence"]).zfill(2) == "07"), None)
@@ -382,10 +373,7 @@ def plot_summary_from_csv(
     saved.append(p2)
 
     # 3) Per-sequence ATE grouped bar across 10 urban sequences
-    cmp_methods = [
-        m for m in ("M1_baseline", "M1_stereo_ba", "M2b_soft_stereo_ba", "M3_R5_stereo_ba", "M3_R6_stereo_consistent")
-        if m in present
-    ]
+    cmp_methods = list(present)
     urban_seqs = ["00", "02", "03", "04", "05", "06", "07", "08", "09", "10"]
     fig, ax = plt.subplots(figsize=(13.0, 5.0), dpi=300)
     xs = np.arange(len(urban_seqs))
@@ -428,13 +416,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--summary-csv",
         type=Path,
         default=None,
-        help="Consolidated KITTI benchmark CSV (e.g. result_stereo_ba.csv) to generate summary figures.",
+        help="Consolidated KITTI benchmark CSV (e.g. result.csv) to generate summary figures.",
     )
     p.add_argument(
         "--baseline-csv",
         type=Path,
         default=None,
-        help="Optional baseline CSV (e.g. result_new.csv) to include M1_baseline/M3_motion_comp reference bars.",
+        help="Optional reference CSV to prepend extra baseline bars.",
     )
     p.add_argument(
         "--out",

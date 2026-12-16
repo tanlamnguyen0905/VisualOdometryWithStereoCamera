@@ -1,4 +1,4 @@
-# M3: Full Motion-Only Hybrid BA (Soft Weighting + Decoupled 6-DoF ICP Motion Comp + Unified Chi^2_2)
+# M3: Full Stereo-Consistent Hybrid BA (Stage-1+2 Stereo BA + Soft-W + Symmetric Stereo 6-DoF ICP + Stereo T_obj Refine + Unified Chi^2_2)
 
 method: M3_motion_comp
 seed: 42
@@ -17,6 +17,8 @@ saliency:
   enabled: true
   alpha: 0.7
   beta: 0.3
+  minmax_norm: true
+  nms_mode: grid
 
 matcher:
   type: bf
@@ -32,6 +34,10 @@ ransac:
   iters: 1000
   reproj_thresh: 2.0
   confidence: 0.999
+  stereo_ba: true                # Stereo Motion-Only Hybrid BA (e_uL, e_vL, e_uR)
+  stage1_stereo_ba: true         # Synchronize Stage-1 static-anchor BA with Stage-2 Stereo BA
+  stereo_u_r_thresh_px: 0.0
+  stereo_u_r_weight: 1.0
   protected_classes:             # Active when dense Cityscapes background labels exist; COCO seg uses ~M gating
     - road
     - building
@@ -86,7 +92,21 @@ motion_comp:
   max_icp_depth_m: 28.0
   max_icp_rmse_m: 0.55
   min_obj_translation_m: 0.08
+  max_obj_translation_m: 3.0
+  max_obj_rotation_deg: 10.0
+  max_obj_tilt_deg: 4.0
   prefer_core_icp: true
+  refine_init_ba: true
+  stereo_inv_var_icp: true
+  symmetric_stereo_icp: true
+  stereo_sigma_d_px: 0.70
+  stereo_sigma_u_px: 0.50
+  refine_obj_reproj: true
+  refine_obj_stereo: true
+  quality_weighted_comp: true
+  comp_weight_min: 0.25
+  compensated_weight: 0.65
+  comp_reproj_gate_px: 2.5
   rigid_classes:
     - car
     - truck

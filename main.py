@@ -151,11 +151,40 @@ def validate_config_schema(cfg: dict) -> list[str]:
                 if isinstance(sem_sec[int_key], bool) or not isinstance(sem_sec[int_key], int) or sem_sec[int_key] < 0:
                     errors.append(f"Invalid semantic.{int_key}={sem_sec[int_key]!r} (expected int >= 0)")
 
+    ransac_sec = cfg.get("ransac")
+    if isinstance(ransac_sec, dict):
+        for bool_key in ("stereo_ba", "stage1_stereo_ba"):
+            if bool_key in ransac_sec and not isinstance(ransac_sec[bool_key], bool):
+                errors.append(f"Invalid ransac.{bool_key}={ransac_sec[bool_key]!r} (expected bool)")
+        for float_key in ("stereo_u_r_thresh_px", "stereo_u_r_weight"):
+            if float_key in ransac_sec and ransac_sec[float_key] is not None:
+                try:
+                    if float(ransac_sec[float_key]) < 0.0:
+                        errors.append(f"Invalid ransac.{float_key}={ransac_sec[float_key]!r} (expected >= 0)")
+                except (TypeError, ValueError):
+                    errors.append(f"Invalid ransac.{float_key}={ransac_sec[float_key]!r} (expected float >= 0)")
+
     mc_sec = cfg.get("motion_comp")
     if isinstance(mc_sec, dict):
-        for bool_key in ("decouple_icp_gate", "prefer_core_icp"):
+        for bool_key in (
+            "decouple_icp_gate",
+            "prefer_core_icp",
+            "refine_init_ba",
+            "stereo_inv_var_icp",
+            "symmetric_stereo_icp",
+            "refine_obj_reproj",
+            "refine_obj_stereo",
+            "quality_weighted_comp",
+        ):
             if bool_key in mc_sec and not isinstance(mc_sec[bool_key], bool):
                 errors.append(f"Invalid motion_comp.{bool_key}={mc_sec[bool_key]!r} (expected bool)")
+        for float_key in ("max_obj_translation_m", "max_obj_rotation_deg", "max_obj_tilt_deg", "comp_reproj_gate_px"):
+            if float_key in mc_sec and mc_sec[float_key] is not None:
+                try:
+                    if float(mc_sec[float_key]) < 0.0:
+                        errors.append(f"Invalid motion_comp.{float_key}={mc_sec[float_key]!r} (expected >= 0)")
+                except (TypeError, ValueError):
+                    errors.append(f"Invalid motion_comp.{float_key}={mc_sec[float_key]!r} (expected float >= 0)")
 
     return errors
 

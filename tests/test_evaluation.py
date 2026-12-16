@@ -110,32 +110,31 @@ def test_diagnostics_hessian_and_scale_drift() -> None:
     assert np.isclose(summary["failure_rate"], 0.0)
 
 
-def test_result_stereo_ba_csv_and_summary_plots(tmp_path) -> None:
-    """Verify consolidated result_stereo_ba.csv has 66 clean rows and plot_summary_from_csv renders PNGs."""
+def test_result_csv_and_summary_plots(tmp_path) -> None:
+    """Verify canonical result.csv has 55 clean rows (5 methods x 11 KITTI seqs) and summary plots render."""
     import csv
     from pathlib import Path
     from scripts.plot_pareto import plot_summary_from_csv
 
-    csv_path = Path("result_stereo_ba.csv")
-    assert csv_path.is_file(), "Missing consolidated result_stereo_ba.csv"
+    csv_path = Path("result.csv")
+    assert csv_path.is_file(), "Missing canonical result.csv"
     with csv_path.open("r", encoding="utf-8", newline="") as f:
         rows = list(csv.DictReader(f))
-    assert len(rows) == 66
+    assert len(rows) == 55
     methods = {r["method"] for r in rows}
     assert methods == {
-        "M1_stereo_ba",
-        "M2_mask_stereo_ba",
-        "M2_hard_stereo_ba",
-        "M2b_soft_stereo_ba",
-        "M3_R5_stereo_ba",
-        "M3_R6_stereo_consistent",
+        "M1_baseline",
+        "M2_mask_only",
+        "M2_hard_temporal",
+        "M2b_soft_weight",
+        "M3_motion_comp",
     }
     for r in rows:
         assert np.isfinite(float(r["ate_rmse_m"]))
         assert np.isfinite(float(r["rpe_t_err_pct"]))
         assert np.isfinite(float(r["rpe_r_err_deg_100m"]))
 
-    out_figs = plot_summary_from_csv(csv_path, tmp_path, baseline_csv=Path("result_new.csv"))
+    out_figs = plot_summary_from_csv(csv_path, tmp_path)
     assert len(out_figs) == 3
     for fig_p in out_figs:
         assert fig_p.is_file() and fig_p.stat().st_size > 10_000
