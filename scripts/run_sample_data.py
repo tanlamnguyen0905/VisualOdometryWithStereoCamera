@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import json
 import os
 import sys
@@ -214,6 +215,13 @@ def parse_args() -> argparse.Namespace:
         help="Methods to run (default: all 5). Accepts full tags or aliases: M1, M2-mask, M2, M2b, M3",
     )
     p.add_argument(
+        "--configs",
+        nargs="+",
+        type=Path,
+        default=None,
+        help="Optional custom YAML config paths to run instead of (or in addition to) --methods",
+    )
+    p.add_argument(
         "--seed",
         type=int,
         default=42,
@@ -253,16 +261,31 @@ def _run_samples(args: argparse.Namespace) -> None:
         if not specs:
             raise ValueError(f"No sequences in {args.data_config} matched --seqs {args.seqs}")
 
-    selected_methods = resolve_methods(args.methods)
+    selected_methods: list[tuple[str, str, bool]] = []
+    cfgs: dict[str, dict[str, Any]] = {}
+    if args.configs:
+        if args.methods:
+            for tag, cfg_rel, uses_sem in resolve_methods(args.methods):
+                selected_methods.append((tag, cfg_rel, uses_sem))
+                cfgs[tag] = enforce_fair_config(load_config(ROOT / cfg_rel), seed=args.seed)
+        for cfg_path in args.configs:
+            full_path = cfg_path if cfg_path.is_absolute() else (ROOT / cfg_path)
+            loaded = enforce_fair_config(load_config(full_path), seed=args.seed)
+            tag = str(loaded.get("method", full_path.stem)).strip()
+            uses_sem = bool(loaded.get("semantic", {}).get("enabled", False))
+            selected_methods.append((tag, str(full_path), uses_sem))
+            cfgs[tag] = loaded
+    else:
+        selected_methods = resolve_methods(args.methods)
+        cfgs = {
+            tag: enforce_fair_config(load_config(ROOT / cfg_rel), seed=args.seed)
+            for tag, cfg_rel, _ in selected_methods
+        }
+
     out_root: Path = args.out_root
     result_csv: Path = args.csv
     out_root.mkdir(parents=True, exist_ok=True)
     result_csv.parent.mkdir(parents=True, exist_ok=True)
-
-    cfgs = {
-        tag: enforce_fair_config(load_config(ROOT / cfg_rel), seed=args.seed)
-        for tag, cfg_rel, _ in selected_methods
-    }
 
     # Resolve/clamp slice bounds against actual sequence lengths before running
     resolved_specs: list[tuple[str, int, int, KittiStereoSequence]] = []
@@ -346,6 +369,8 @@ def _run_samples(args: argparse.Namespace) -> None:
                 f"inl={m['diagnostics']['mean_inliers']:.1f} | FPS={m['runtime']['fps']:.1f} ({dt:.1f}s)",
                 flush=True,
             )
+            del pipe, summary
+            gc.collect()
 
     n_final = write_sample_csv(out_root, result_csv, csv_specs, selected_methods, in_memory_metrics)
     total_dt = time.perf_counter() - t_all

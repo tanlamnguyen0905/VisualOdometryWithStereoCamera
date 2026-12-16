@@ -27,11 +27,17 @@ import numpy as np
 
 # Consistent color & marker palette per method family
 METHOD_STYLES: dict[str, dict[str, Any]] = {
-    "M1_baseline": {"color": "#2c3e50", "marker": "o", "label": "M1 (Baseline)"},
+    "M1_baseline": {"color": "#7f8c8d", "marker": "o", "label": "M1 (Baseline)"},
     "M2_mask_only": {"color": "#e74c3c", "marker": "s", "label": "M2-mask (Blind)"},
     "M2_hard_temporal": {"color": "#f39c12", "marker": "^", "label": "M2 (Selective)"},
     "M2b_soft_weight": {"color": "#2980b9", "marker": "D", "label": "M2b (Soft-W)"},
-    "M3_motion_comp": {"color": "#27ae60", "marker": "*", "label": "M3 (Hybrid ICP)"},
+    "M3_motion_comp": {"color": "#27ae60", "marker": "*", "label": "M3 (Orig ICP)"},
+    "M1_stereo_ba": {"color": "#34495e", "marker": "o", "label": "M1 + Stereo BA"},
+    "M2_mask_stereo_ba": {"color": "#c0392b", "marker": "s", "label": "M2-mask + Stereo BA"},
+    "M2_hard_stereo_ba": {"color": "#d35400", "marker": "^", "label": "M2 + Stereo BA"},
+    "M2b_soft_stereo_ba": {"color": "#2980b9", "marker": "D", "label": "M2b + Stereo BA"},
+    "M3_R5_stereo_ba": {"color": "#16a085", "marker": "P", "label": "M3_R5 + Stereo BA"},
+    "M3_R6_stereo_consistent": {"color": "#1e8449", "marker": "*", "label": "M3_R6 (Final)"},
 }
 FALLBACK_COLORS: tuple[str, ...] = ("#8e44ad", "#16a085", "#d35400", "#7f8c8d", "#c0392b")
 
@@ -273,17 +279,162 @@ def plot_hessian_and_inliers(runs: Sequence[dict[str, Any]], out_path: Path) -> 
     plt.close(fig)
 
 
+def plot_summary_from_csv(
+    stereo_csv: Path,
+    out_dir: Path,
+    baseline_csv: Path | None = None,
+) -> list[Path]:
+    """Generate 300-DPI KITTI 00-10 summary figures from consolidated benchmark CSVs."""
+    rows: list[dict[str, str]] = []
+    if baseline_csv is not None and baseline_csv.is_file():
+        with baseline_csv.open("r", encoding="utf-8", newline="") as f:
+            for r in csv.DictReader(f):
+                if r.get("method") in ("M1_baseline", "M3_motion_comp"):
+                    rows.append(r)
+    with stereo_csv.open("r", encoding="utf-8", newline="") as f:
+        rows.extend(csv.DictReader(f))
+
+    order = [
+        "M1_baseline",
+        "M3_motion_comp",
+        "M1_stereo_ba",
+        "M2_mask_stereo_ba",
+        "M2_hard_stereo_ba",
+        "M2b_soft_stereo_ba",
+        "M3_R5_stereo_ba",
+        "M3_R6_stereo_consistent",
+    ]
+    present = [m for m in order if any(r["method"] == m for r in rows)]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[Path] = []
+
+    # 1) Urban 10-seq progression (ATE RMSE & RPE r_err)
+    urban_ate, urban_rerr, labels, colors = [], [], [], []
+    for i, m in enumerate(present):
+        m_rows = [r for r in rows if r["method"] == m and str(r["sequence"]).zfill(2) != "01"]
+        urban_ate.append(float(np.mean([float(r["ate_rmse_m"]) for r in m_rows])))
+        urban_rerr.append(float(np.mean([float(r["rpe_r_err_deg_100m"]) for r in m_rows])))
+        st = _style_for(m, i)
+        labels.append(st["label"])
+        colors.append(st["color"])
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.0, 5.0), dpi=300)
+    x = np.arange(len(present))
+    b1 = ax1.bar(x, urban_ate, color=colors, edgecolor="black", linewidth=0.6, alpha=0.92)
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(labels, rotation=28, ha="right", fontsize=8.5)
+    ax1.set_ylabel("Mean Urban ATE RMSE [m] ↓")
+    ax1.set_title("10-Sequence Urban ATE Progression (KITTI 00, 02–10)")
+    ax1.grid(axis="y", linestyle=":", alpha=0.55)
+    for bar, val in zip(b1, urban_ate):
+        ax1.text(bar.get_x() + bar.get_width() / 2, val + 0.12, f"{val:.2f}", ha="center", va="bottom", fontsize=8)
+
+    b2 = ax2.bar(x, urban_rerr, color=colors, edgecolor="black", linewidth=0.6, alpha=0.92)
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(labels, rotation=28, ha="right", fontsize=8.5)
+    ax2.set_ylabel("Mean Urban RPE r_err [deg/100m] ↓")
+    ax2.set_title("10-Sequence Urban Rotational Drift Progression")
+    ax2.set_ylim(0.80, max(urban_rerr) + 0.04)
+    ax2.grid(axis="y", linestyle=":", alpha=0.55)
+    for bar, val in zip(b2, urban_rerr):
+        ax2.text(bar.get_x() + bar.get_width() / 2, val + 0.004, f"{val:.3f}", ha="center", va="bottom", fontsize=8)
+
+    fig.tight_layout()
+    p1 = out_dir / "urban_ate_progression.png"
+    fig.savefig(p1, dpi=300)
+    plt.close(fig)
+    saved.append(p1)
+
+    # 2) Dynamic-heavy Seq 07 comparison (ATE, t_err, r_err)
+    seq07_methods = [m for m in present if m != "M1_baseline"]
+    s07_ate, s07_terr, s07_rerr, s07_lbl, s07_col = [], [], [], [], []
+    for i, m in enumerate(seq07_methods):
+        mr = next((r for r in rows if r["method"] == m and str(r["sequence"]).zfill(2) == "07"), None)
+        if mr is None:
+            continue
+        s07_ate.append(float(mr["ate_rmse_m"]))
+        s07_terr.append(float(mr["rpe_t_err_pct"]))
+        s07_rerr.append(float(mr["rpe_r_err_deg_100m"]))
+        st = _style_for(m, i)
+        s07_lbl.append(st["label"])
+        s07_col.append(st["color"])
+
+    fig, axes = plt.subplots(1, 3, figsize=(14.0, 4.4), dpi=300)
+    x7 = np.arange(len(s07_lbl))
+    for ax, vals, title, fmt in [
+        (axes[0], s07_ate, "Seq 07 ATE RMSE [m] ↓", "{:.2f}"),
+        (axes[1], s07_terr, "Seq 07 RPE t_err [%] ↓", "{:.2f}"),
+        (axes[2], s07_rerr, "Seq 07 RPE r_err [deg/100m] ↓", "{:.3f}"),
+    ]:
+        bars = ax.bar(x7, vals, color=s07_col, edgecolor="black", linewidth=0.6, alpha=0.92)
+        ax.set_xticks(x7)
+        ax.set_xticklabels(s07_lbl, rotation=30, ha="right", fontsize=8)
+        ax.set_title(title, fontsize=10)
+        ax.grid(axis="y", linestyle=":", alpha=0.55)
+        offset = max(vals) * 0.02
+        for bar, val in zip(bars, vals):
+            ax.text(bar.get_x() + bar.get_width() / 2, val + offset, fmt.format(val), ha="center", va="bottom", fontsize=7.5)
+    fig.suptitle("Dynamic-Heavy Urban Benchmark: KITTI Seq 07 (1,101 Frames)", fontsize=11.5, y=1.02)
+    fig.tight_layout()
+    p2 = out_dir / "seq07_dynamic_comparison.png"
+    fig.savefig(p2, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    saved.append(p2)
+
+    # 3) Per-sequence ATE grouped bar across 10 urban sequences
+    cmp_methods = [
+        m for m in ("M1_baseline", "M1_stereo_ba", "M2b_soft_stereo_ba", "M3_R5_stereo_ba", "M3_R6_stereo_consistent")
+        if m in present
+    ]
+    urban_seqs = ["00", "02", "03", "04", "05", "06", "07", "08", "09", "10"]
+    fig, ax = plt.subplots(figsize=(13.0, 5.0), dpi=300)
+    xs = np.arange(len(urban_seqs))
+    w = 0.8 / max(1, len(cmp_methods))
+    for idx, m in enumerate(cmp_methods):
+        st = _style_for(m, idx)
+        vals = [
+            float(next(r["ate_rmse_m"] for r in rows if r["method"] == m and str(r["sequence"]).zfill(2) == s))
+            for s in urban_seqs
+        ]
+        ax.bar(xs + (idx - (len(cmp_methods) - 1) / 2) * w, vals, width=w, color=st["color"], label=st["label"], edgecolor="black", linewidth=0.4)
+    ax.set_xticks(xs)
+    ax.set_xticklabels([f"Seq {s}" for s in urban_seqs], fontsize=9)
+    ax.set_ylabel("ATE RMSE [m] ↓")
+    ax.set_title("Per-Sequence Urban ATE Comparison (KITTI 00, 02–10)")
+    ax.grid(axis="y", linestyle=":", alpha=0.55)
+    ax.legend(loc="upper right", fontsize=8.5, ncol=2)
+    fig.tight_layout()
+    p3 = out_dir / "per_seq_ate_comparison.png"
+    fig.savefig(p3, dpi=300)
+    plt.close(fig)
+    saved.append(p3)
+
+    return saved
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for `scripts/plot_pareto.py`."""
     p = argparse.ArgumentParser(
         prog="plot_pareto.py",
-        description="Generate Pareto tradeoff, error curve, and Hessian diagnostic plots.",
+        description="Generate Pareto tradeoff, error curve, Hessian, and KITTI summary plots.",
     )
     p.add_argument(
         "--runs",
         nargs="+",
-        required=True,
+        default=None,
         help="Paths or glob patterns to metrics.json files or experiment directories.",
+    )
+    p.add_argument(
+        "--summary-csv",
+        type=Path,
+        default=None,
+        help="Consolidated KITTI benchmark CSV (e.g. result_stereo_ba.csv) to generate summary figures.",
+    )
+    p.add_argument(
+        "--baseline-csv",
+        type=Path,
+        default=None,
+        help="Optional baseline CSV (e.g. result_new.csv) to include M1_baseline/M3_motion_comp reference bars.",
     )
     p.add_argument(
         "--out",
@@ -295,7 +446,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--out-dir",
         type=Path,
         default=None,
-        help="Optional directory for `error_curve.png` and `hessian.png` (defaults to --out parent).",
+        help="Optional directory for output figures (defaults to --out parent).",
     )
     return p.parse_args(argv)
 
@@ -303,13 +454,26 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point."""
     args = parse_args(argv)
+    out_dir = args.out_dir if args.out_dir is not None else args.out.parent
+
+    if args.summary_csv is not None:
+        saved = plot_summary_from_csv(args.summary_csv, out_dir, baseline_csv=args.baseline_csv)
+        print(f"[OK] Generated {len(saved)} summary figures in {out_dir}:")
+        for p in saved:
+            print(f"  - {p}")
+        if not args.runs:
+            return 0
+
+    if not args.runs:
+        print("[ERROR] Provide either --runs or --summary-csv.")
+        return 2
+
     metric_files = resolve_metric_files(args.runs)
     if not metric_files:
         print(f"[ERROR] No metrics.json files found matching: {args.runs}")
         return 2
 
     runs = [load_run_bundle(mp) for mp in metric_files]
-    out_dir = args.out_dir if args.out_dir is not None else args.out.parent
     tradeoff_path = args.out
     error_path = out_dir / "error_curve.png"
     hessian_path = out_dir / "hessian.png"

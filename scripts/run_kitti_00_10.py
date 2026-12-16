@@ -20,6 +20,7 @@ import argparse
 import copy
 import csv
 import ctypes
+import gc
 import json
 import os
 import sys
@@ -174,11 +175,17 @@ def ensure_masks(seq_id: str, sequence: KittiStereoSequence, sem_cfg: dict, star
     return cache_dir
 
 
-def write_result_csv(out_root: Path, result_csv: Path, seq_order: list[str]) -> int:
+def write_result_csv(
+    out_root: Path,
+    result_csv: Path,
+    seq_order: list[str],
+    methods_list: Optional[list[tuple[str, str, bool]]] = None,
+) -> int:
     """Scan `out_root/*/metrics.json` and write sorted `result_csv`."""
     rows: list[dict] = []
+    active_methods = methods_list if methods_list is not None else METHODS
     for seq_id in seq_order:
-        for tag, _, _ in METHODS:
+        for tag, _, _ in active_methods:
             mp = out_root / f"seq{seq_id}_{tag}" / "metrics.json"
             if not mp.exists():
                 continue
@@ -276,6 +283,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Fair 5-way KITTI 00-10 Stereo VO benchmark runner.")
     p.add_argument("--seqs", nargs="+", default=SEQUENCES_RUN_ORDER, help="Sequence IDs to run (default: 00-10 shortest-first)")
     p.add_argument("--methods", nargs="+", default=None, help="Optional subset of method tags to run (e.g. m1_baseline m2_mask_only)")
+    p.add_argument("--configs", nargs="+", type=Path, default=None, help="Optional custom YAML config paths to run instead of default METHODS")
     p.add_argument("--frames", type=str, default=None, help="Optional frame slice e.g. 0:500 (default: full sequence)")
     p.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed locked across all 5 methods")
     p.add_argument("--out-root", type=Path, default=DEFAULT_OUT_ROOT, help="Output root directory")
@@ -298,16 +306,27 @@ def main() -> None:
 
 
 def _run_benchmark(args: argparse.Namespace, out_root: Path, result_csv: Path) -> None:
-    cfgs = {
-        tag: enforce_fair_config(load_config(ROOT / cfg_rel), seed=args.seed)
-        for tag, cfg_rel, _ in METHODS
-    }
-    selected_methods = METHODS
-    if args.methods:
-        allowed = set(args.methods)
-        selected_methods = [m for m in METHODS if m[0] in allowed]
-        if not selected_methods:
-            raise ValueError(f"No matching methods for --methods {args.methods}")
+    if args.configs:
+        selected_methods: list[tuple[str, str, bool]] = []
+        cfgs: dict[str, dict] = {}
+        for cfg_path in args.configs:
+            full_path = cfg_path if cfg_path.is_absolute() else (ROOT / cfg_path)
+            loaded = enforce_fair_config(load_config(full_path), seed=args.seed)
+            tag = str(loaded.get("method", full_path.stem)).strip()
+            uses_sem = bool(loaded.get("semantic", {}).get("enabled", False))
+            selected_methods.append((tag, str(full_path), uses_sem))
+            cfgs[tag] = loaded
+    else:
+        cfgs = {
+            tag: enforce_fair_config(load_config(ROOT / cfg_rel), seed=args.seed)
+            for tag, cfg_rel, _ in METHODS
+        }
+        selected_methods = METHODS
+        if args.methods:
+            allowed = set(args.methods)
+            selected_methods = [m for m in METHODS if m[0] in allowed]
+            if not selected_methods:
+                raise ValueError(f"No matching methods for --methods {args.methods}")
 
     sort_order = SEQUENCES_SORT_ORDER + [
         s for s in args.seqs if s not in SEQUENCES_SORT_ORDER
@@ -320,7 +339,8 @@ def _run_benchmark(args: argparse.Namespace, out_root: Path, result_csv: Path) -
     print(f"Shared    : feature=orb(2000, fast=15), saliency=Grid-NMS(a=0.7, b=0.3), matcher=bf(0.75), align=se3", flush=True)
     print(f"Output    : {out_root}  ->  {result_csv}", flush=True)
 
-    n_init = write_result_csv(out_root, result_csv, sort_order)
+    csv_methods = selected_methods if args.configs else METHODS
+    n_init = write_result_csv(out_root, result_csv, sort_order, csv_methods)
     print(f"[INIT] Existing fair runs in {result_csv.name}: {n_init}", flush=True)
 
     for seq_id in args.seqs:
@@ -365,7 +385,7 @@ def _run_benchmark(args: argparse.Namespace, out_root: Path, result_csv: Path) -
             summary = pipe.run(output_dir=out_dir)
             m = summary.metrics
             dt = time.perf_counter() - t0
-            n_done = write_result_csv(out_root, result_csv, sort_order)
+            n_done = write_result_csv(out_root, result_csv, sort_order, csv_methods)
             print(
                 f"  -> [{n_done}] ATE={m['ate']['rmse']:.4f}m | t_err={m['rpe']['t_err']:.3f}% | "
                 f"r_err={m['rpe']['r_err']:.3f} | H={m['diagnostics']['hessian_cond']:.0f} | "
@@ -373,8 +393,12 @@ def _run_benchmark(args: argparse.Namespace, out_root: Path, result_csv: Path) -
                 f"(med={1000.0/max(m['runtime']['median_ms'],1e-3):.1f}) ({dt:.0f}s)",
                 flush=True,
             )
+            del pipe, summary, m
+            gc.collect()
+        del sequence
+        gc.collect()
 
-    n_final = write_result_csv(out_root, result_csv, sort_order)
+    n_final = write_result_csv(out_root, result_csv, sort_order, csv_methods)
     print(f"[ALL DONE] {n_final} fair runs written to {result_csv}", flush=True)
 
 

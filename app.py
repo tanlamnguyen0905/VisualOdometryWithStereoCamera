@@ -33,9 +33,17 @@ from stereo_vo.dataset import KittiStereoSequence, load_kitti_poses, save_kitti_
 from stereo_vo.pipeline import StereoVOPipeline
 
 PIPELINE_PRESETS: dict[str, tuple[str, str]] = {
-    "M1 — Stereo VO Baseline (Geometric)": (
+    "M3_R6 — Final Stereo-Consistent Hybrid (Recommended)": (
+        "configs/ablations/m3_r6_stereo_consistent.yaml",
+        "Final method: Stage-1+2 Stereo Hybrid BA (e_uL, e_vL, e_uR) + Symmetric Stereo ICP + Stereo T_obj Refine (Analytic Jacobian) + Unified Chi²-2.",
+    ),
+    "M1_stereo_ba — Fair Stereo BA Baseline (Geometric)": (
+        "configs/ablations/m1_stereo_ba.yaml",
+        "Fair geometric control with Stereo Hybrid BA (e_uL, e_vL, e_uR) + Grid-NMS ORB.",
+    ),
+    "M1 — Legacy Stereo VO Baseline (Mono BA)": (
         "configs/baseline.yaml",
-        "Geometric Stereo VO Baseline: ORB + PnP RANSAC + Motion-Only Huber BA.",
+        "Original Geometric Stereo VO Baseline: ORB + PnP RANSAC + Motion-Only Huber BA.",
     ),
     "M2-mask — Blind Dynamic Mask (DS-SLAM / DynaSLAM Replay)": (
         "configs/mask_only.yaml",
@@ -49,9 +57,9 @@ PIPELINE_PRESETS: dict[str, tuple[str, str]] = {
         "configs/soft_weight.yaml",
         "Preserves feature count with continuous semantic-confidence weights W in Motion-Only Hybrid BA.",
     ),
-    "M3 — Full Hybrid (Soft-W + Decoupled 6-DoF ICP + Depth Prior)": (
+    "M3 — Legacy Hybrid (Soft-W + Decoupled 6-DoF ICP)": (
         "configs/motion_comp.yaml",
-        "Dual-gate 6-DoF ICP motion compensation + object-size depth prior + soft-weighted Motion-Only Hybrid BA.",
+        "Original M3: Dual-gate 6-DoF ICP motion compensation + soft-weighted Motion-Only Hybrid BA (Mono BA).",
     ),
 }
 
