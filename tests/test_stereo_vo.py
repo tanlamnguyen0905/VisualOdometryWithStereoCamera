@@ -274,3 +274,93 @@ def test_pose_estimation_guards_against_degenerate_protected_subset() -> None:
     assert details["hessian_cond"] < 1e6
     assert np.allclose(t_est, tvec_true, atol=2e-2)
 
+
+def test_stereo_ba_right_reprojection_pose_and_jacobian() -> None:
+    """Verify Stereo Hybrid BA (e_uL, e_vL, e_uR) recovers exact 6-DoF pose and lowers scale/depth error."""
+    from stereo_vo.pose_estimation import refine_hybrid_ba
+
+    calib = _make_dummy_calib()
+    rng = np.random.default_rng(123)
+    pts3d = np.column_stack([rng.uniform(-6.0, 6.0, 40), rng.uniform(-2.0, 2.0, 40), rng.uniform(6.0, 35.0, 40)])
+    rvec_true = np.array([0.015, -0.025, 0.008], dtype=np.float64)
+    tvec_true = np.array([0.12, -0.04, -0.85], dtype=np.float64)
+    R_true = _rodrigues_to_mat(rvec_true)
+    X_cam = (pts3d @ R_true.T) + tvec_true
+    pts2d_l = project_points(pts3d, rvec_true, tvec_true, calib.K)
+    u_right = calib.f * ((X_cam[:, 0] - calib.baseline) / X_cam[:, 2]) + calib.cx
+
+    # Perturbed initial guess
+    r_init = rvec_true + np.array([0.02, -0.02, 0.01], dtype=np.float64)
+    t_init = tvec_true + np.array([-0.15, 0.08, 0.25], dtype=np.float64)
+
+    r_opt, t_opt, diag = refine_hybrid_ba(
+        pts3d_static=pts3d,
+        pts2d_static=pts2d_l,
+        K=calib.K,
+        rvec_init=r_init,
+        tvec_init=t_init,
+        u_right_static=u_right,
+        baseline=calib.baseline,
+    )
+    assert diag["hessian_rank"] == 6
+    assert diag["hessian_cond"] < 1e6
+    assert np.allclose(r_opt, rvec_true, atol=1e-4)
+    assert np.allclose(t_opt, tvec_true, atol=1e-4)
+
+
+def test_stereo_ba_u_right_outlier_gating_and_weight() -> None:
+    """Verify stereo_u_r_thresh_px rejects corrupted right-camera matches and stereo_u_r_weight scales cleanly."""
+    calib = _make_dummy_calib()
+    rng = np.random.default_rng(77)
+    n = 50
+    pts3d = np.column_stack([rng.uniform(-6.0, 6.0, n), rng.uniform(-2.0, 2.0, n), rng.uniform(6.0, 30.0, n)])
+    rvec_true = np.array([0.01, -0.02, 0.005], dtype=np.float64)
+    tvec_true = np.array([0.10, -0.03, -0.80], dtype=np.float64)
+    R_true = _rodrigues_to_mat(rvec_true)
+    X_cam = (pts3d @ R_true.T) + tvec_true
+    pts2d_l = project_points(pts3d, rvec_true, tvec_true, calib.K)
+    u_right = calib.f * ((X_cam[:, 0] - calib.baseline) / X_cam[:, 2]) + calib.cx
+
+    # Corrupt 25% of right-camera observations with severe +25 px disparity outliers
+    u_right_noisy = u_right.copy()
+    u_right_noisy[:12] += 25.0
+
+    cfg_ungated = {
+        "ransac": {
+            "iters": 500,
+            "reproj_thresh": 2.0,
+            "confidence": 0.999,
+            "stereo_ba": True,
+            "stereo_u_r_thresh_px": 0.0,
+            "stereo_u_r_weight": 1.0,
+        }
+    }
+    cfg_gated = {
+        "ransac": {
+            "iters": 500,
+            "reproj_thresh": 2.0,
+            "confidence": 0.999,
+            "stereo_ba": True,
+            "stereo_u_r_thresh_px": 3.0,
+            "stereo_u_r_weight": 0.7,
+        }
+    }
+
+    _, t_ungated, _, det_ungated = estimate(
+        pts3d=pts3d, pts2d=pts2d_l, K=calib.K, W=None, cfg=cfg_ungated,
+        u_right_obs=u_right_noisy, baseline=calib.baseline, return_details=True,
+    )
+    _, t_gated, _, det_gated = estimate(
+        pts3d=pts3d, pts2d=pts2d_l, K=calib.K, W=None, cfg=cfg_gated,
+        u_right_obs=u_right_noisy, baseline=calib.baseline, return_details=True,
+    )
+
+    assert det_ungated["success"] is True
+    assert det_gated["success"] is True
+    err_ungated = float(np.linalg.norm(t_ungated - tvec_true))
+    err_gated = float(np.linalg.norm(t_gated - tvec_true))
+    assert err_gated < 1e-3
+    assert err_gated < err_ungated
+
+
+

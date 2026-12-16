@@ -96,6 +96,11 @@ def rho(
         raw_rho *= np.float32(1.0) - np.float32(0.85) * (p_clamped * p_clamped)
 
     np.clip(raw_rho, np.float32(0.0), np.float32(1.0), out=raw_rho)
+    if bool(sal_cfg.get("minmax_norm", False)) and raw_rho.size:
+        min_v = float(raw_rho.min())
+        max_v = float(raw_rho.max())
+        if max_v - min_v > 1e-6:
+            raw_rho = (raw_rho - np.float32(min_v)) * np.float32(1.0 / (max_v - min_v))
     return raw_rho
 
 
@@ -107,6 +112,7 @@ def saliency_weighted_nms(
     nms_radius: int = 4,
     grid_rows: int = 4,
     grid_cols: int = 8,
+    nms_mode: str = "disk",
 ) -> np.ndarray:
     """Select up to `nfeatures` keypoints via saliency-proportional grid-stratified Euclidean NMS.
 
@@ -175,8 +181,50 @@ def saliency_weighted_nms(
         flat_q = max(1, int(np.ceil(nfeatures / float(num_cells))))
         cell_quotas = [flat_q] * num_cells
 
-    # Exact-radius O(1) pixel-level bytearray NMS: single byte lookup per candidate + C-speed slice stamp per kept point
     r_nms = max(0, int(nms_radius))
+    mode = str(nms_mode).lower().strip()
+    global_order = np.argsort(-combined)
+    cids = cell_ids.tolist()
+    order_list = global_order.tolist()
+
+    if mode == "grid":
+        # Cell-strided occupancy grid NMS (step = max(1, r_nms)), matching pre-6388be3 density
+        step = max(1, r_nms)
+        gw = (w // step) + 1
+        gh = (h // step) + 1
+        occ = bytearray(gh * gw)
+        u_g = (u // step).tolist()
+        v_g = (v // step).tolist()
+
+        cell_counts = [0] * num_cells
+        selected: list[int] = []
+        overflow: list[int] = []
+        for idx in order_list:
+            cell_key = v_g[idx] * gw + u_g[idx]
+            if occ[cell_key]:
+                continue
+            cid = cids[idx]
+            if cell_counts[cid] < cell_quotas[cid]:
+                selected.append(idx)
+                occ[cell_key] = 1
+                cell_counts[cid] += 1
+                if len(selected) >= nfeatures:
+                    break
+            else:
+                overflow.append(idx)
+
+        if len(selected) < nfeatures and overflow:
+            for idx in overflow:
+                cell_key = v_g[idx] * gw + u_g[idx]
+                if occ[cell_key]:
+                    continue
+                selected.append(idx)
+                occ[cell_key] = 1
+                if len(selected) >= nfeatures:
+                    break
+        return np.asarray(selected[:nfeatures], dtype=np.int64)
+
+    # Exact-radius O(1) pixel-level bytearray NMS: single byte lookup per candidate + C-speed slice stamp per kept point
     occ = bytearray(h * w)
     # Precompute circular row spans for Euclidean radius r_nms (dx^2 + dy^2 < r_nms^2)
     disk_spans: list[tuple[int, int]] = []
@@ -191,11 +239,8 @@ def saliency_weighted_nms(
         if span_len not in stamp_cache:
             stamp_cache[span_len] = b"\x01" * span_len
 
-    global_order = np.argsort(-combined)
     u_list = u.tolist()
     v_list = v.tolist()
-    cids = cell_ids.tolist()
-    order_list = global_order.tolist()
 
     def _stamp(px: int, py: int) -> None:
         for dy, dx_max in disk_spans:

@@ -899,3 +899,316 @@ def test_decoupled_icp_gate_blocks_halo_spillover_and_far_noisy_clusters() -> No
     assert list(comp["transforms"].keys()) == [1]
     assert np.all(comp["comp_mask"][0:4])
     assert not np.any(comp["comp_mask"][4:12])
+
+
+def test_motion_compensation_ablation_flags() -> None:
+    """Verify A2/A3/A4 opt-in motion_comp flags: depth-weighted ICP, 2D reproj gate, quality weights, and 3D-2D refine."""
+    K = np.array([[718.856, 0.0, 607.193], [0.0, 718.856, 185.216], [0.0, 0.0, 1.0]], dtype=np.float64)
+    rng = np.random.default_rng(7)
+    # 8 points on a rigid car at Z ~ 12m moving by +0.55m in X, -0.15m in Z
+    pts_prev = np.column_stack([
+        rng.uniform(-1.5, 0.5, size=8),
+        rng.uniform(-0.4, 0.8, size=8),
+        rng.uniform(11.0, 14.0, size=8),
+    ])
+    T_true = np.eye(4, dtype=np.float64)
+    T_true[:3, 3] = np.array([0.55, 0.0, -0.15])
+    pts_curr = (pts_prev @ T_true[:3, :3].T) + T_true[:3, 3]
+
+    # Project true current 3D points to 2D observations (T_rel_init = I)
+    u = K[0, 0] * (pts_curr[:, 0] / pts_curr[:, 2]) + K[0, 2]
+    v = K[1, 1] * (pts_curr[:, 1] / pts_curr[:, 2]) + K[1, 2]
+    pts2d_curr = np.column_stack([u, v])
+    # Inject 1 severe 2D outlier on the last point (should be gated out by comp_reproj_gate_px=2.0)
+    pts2d_curr[-1, 0] += 25.0
+
+    # Add small 3D stereo Z-noise on curr points so quality weighting & 3D-2D refine exercise non-zero residual
+    pts_curr_noisy = pts_curr.copy()
+    pts_curr_noisy[:, 2] += rng.normal(0.0, 0.08, size=8)
+
+    cfg = {
+        "motion_comp": {
+            "enabled": True,
+            "icp_iters": 15,
+            "decouple_icp_gate": True,
+            "max_icp_depth_m": 28.0,
+            "max_icp_rmse_m": 0.55,
+            "min_obj_translation_m": 0.08,
+            "min_cluster_points": 4,
+            "prefer_core_icp": True,
+            "depth_weighted_icp": True,
+            "quality_weighted_comp": True,
+            "comp_weight_min": 0.25,
+            "compensated_weight": 0.65,
+            "comp_reproj_gate_px": 2.0,
+            "refine_obj_reproj": True,
+            "rigid_classes": ["car"],
+        }
+    }
+
+    car_cid = CITYSCAPES_NAME_TO_ID["car"]
+    comp = motion_compensation.compensate_rigid_objects(
+        m_pts3d_prev=pts_prev,
+        m_pts2d_curr=pts2d_curr,
+        m_pts3d_curr_valid=pts_curr_noisy,
+        m_has_curr_3d=np.ones(8, dtype=bool),
+        is_moving=np.ones(8, dtype=bool),
+        instance_ids_kpts=np.ones(8, dtype=np.int32),
+        class_ids_kpts=np.full(8, car_cid, dtype=np.int32),
+        T_rel_init=np.eye(4, dtype=np.float64),
+        cfg=cfg,
+        K=K,
+    )
+    assert list(comp["transforms"].keys()) == [1]
+    # Outlier point index 7 must be excluded by comp_reproj_gate_px=2.0
+    assert not comp["comp_mask"][7]
+    assert int(np.sum(comp["comp_mask"])) >= 6
+    assert len(comp["comp_indices"]) == len(comp["pts3d_comp"])
+    # Quality-modulated weights must lie within [comp_weight_min, compensated_weight]
+    assert np.all(comp["weights_comp"] >= 0.25 - 1e-9)
+    assert np.all(comp["weights_comp"] <= 0.65 + 1e-9)
+    # Recovered translation should stay close to true [0.55, 0.0, -0.15]
+    t_est = comp["transforms"][1][:3, 3]
+    assert np.linalg.norm(t_est - T_true[:3, 3]) < 0.20
+
+
+def test_stereo_inv_var_icp_and_ground_vehicle_tilt_gate() -> None:
+    """Verify inverse-variance stereo ICP weights and out-of-plane pitch/roll tilt gate."""
+    pts = np.array([[0.0, 0.0, 10.0], [0.0, 0.0, 20.0], [0.0, 0.0, 30.0]], dtype=np.float64)
+    w = motion_compensation._stereo_inv_var_weights(pts, focal_px=718.0, baseline_m=0.54)
+    assert w.shape == (3,)
+    assert w[0] > w[1] * 10.0
+    assert w[1] > w[2] * 4.0
+
+    # Pure yaw (7 deg around Y in cam0) has ~0 deg tilt; pitch (8 deg around X) has ~8 deg tilt
+    yaw = np.radians(7.0)
+    R_yaw = np.array(
+        [[np.cos(yaw), 0.0, np.sin(yaw)], [0.0, 1.0, 0.0], [-np.sin(yaw), 0.0, np.cos(yaw)]],
+        dtype=np.float64,
+    )
+    pitch = np.radians(8.0)
+    R_pitch = np.array(
+        [[1.0, 0.0, 0.0], [0.0, np.cos(pitch), -np.sin(pitch)], [0.0, np.sin(pitch), np.cos(pitch)]],
+        dtype=np.float64,
+    )
+    assert motion_compensation._rotation_tilt_deg(R_yaw) < 1e-6
+    assert abs(motion_compensation._rotation_tilt_deg(R_pitch) - 8.0) < 1e-3
+
+    rng = np.random.default_rng(7)
+    src = np.column_stack([rng.uniform(-1.0, 1.0, 12), rng.uniform(-0.6, 0.6, 12), rng.uniform(10.0, 18.0, 12)])
+    t_move = np.array([0.5, 0.0, -0.3], dtype=np.float64)
+    dst_yaw = (src @ R_yaw.T) + t_move
+    dst_pitch = (src @ R_pitch.T) + t_move
+
+    cfg = {
+        "motion_comp": {
+            "enabled": True,
+            "icp_iters": 15,
+            "decouple_icp_gate": True,
+            "max_icp_rmse_m": 0.55,
+            "min_obj_translation_m": 0.08,
+            "max_obj_translation_m": 3.0,
+            "max_obj_rotation_deg": 10.0,
+            "max_obj_tilt_deg": 4.0,
+            "stereo_inv_var_icp": True,
+        }
+    }
+    res_ok = motion_compensation.estimate({1: src}, {1: dst_yaw}, cfg, init_matched=True)
+    res_bad = motion_compensation.estimate({2: src}, {2: dst_pitch}, cfg, init_matched=True)
+    assert 1 in res_ok
+    assert 2 not in res_bad
+
+
+def test_cov_weighted_comp_decays_with_depth_and_icp_rmse() -> None:
+    """Verify covariance-propagated pseudo-static weights decrease with Z_med and ICP RMSE."""
+    K = _camera_K()
+    rng = np.random.default_rng(11)
+    # Near car (~10m) vs far car (~24m) with identical rigid translation
+    near_prev = np.column_stack([rng.uniform(-0.8, 0.8, 10), rng.uniform(-0.5, 0.5, 10), rng.uniform(9.5, 10.5, 10)])
+    far_prev = np.column_stack([rng.uniform(-0.8, 0.8, 10), rng.uniform(-0.5, 0.5, 10), rng.uniform(23.5, 24.5, 10)])
+    t_move = np.array([0.5, 0.0, -0.2], dtype=np.float64)
+    near_curr = near_prev + t_move
+    far_curr = far_prev + t_move
+
+    pts3d_prev = np.vstack([near_prev, far_prev])
+    pts3d_curr = np.vstack([near_curr, far_curr])
+    uv_h = pts3d_curr @ K.T
+    pts2d_curr = uv_h[:, :2] / uv_h[:, 2:3]
+
+    cfg = {
+        "motion_comp": {
+            "enabled": True,
+            "icp_iters": 15,
+            "decouple_icp_gate": True,
+            "max_icp_depth_m": 28.0,
+            "max_icp_rmse_m": 0.55,
+            "min_obj_translation_m": 0.08,
+            "max_obj_translation_m": 3.0,
+            "max_obj_rotation_deg": 10.0,
+            "max_obj_tilt_deg": 4.0,
+            "stereo_inv_var_icp": True,
+            "cov_weighted_comp": True,
+            "comp_sigma_icp_m": 0.25,
+            "comp_z_ref_m": 20.0,
+            "comp_n_ref": 8.0,
+            "comp_weight_min": 0.10,
+            "compensated_weight": 0.65,
+            "comp_reproj_gate_px": 2.5,
+            "rigid_classes": ["car"],
+        }
+    }
+    car_cid = CITYSCAPES_NAME_TO_ID["car"]
+    comp = motion_compensation.compensate_rigid_objects(
+        m_pts3d_prev=pts3d_prev,
+        m_pts2d_curr=pts2d_curr,
+        m_pts3d_curr_valid=pts3d_curr,
+        m_has_curr_3d=np.ones(20, dtype=bool),
+        is_moving=np.ones(20, dtype=bool),
+        instance_ids_kpts=np.array([1] * 10 + [2] * 10, dtype=np.int32),
+        class_ids_kpts=np.full(20, car_cid, dtype=np.int32),
+        T_rel_init=np.eye(4, dtype=np.float64),
+        cfg=cfg,
+        K=K,
+    )
+    assert set(comp["transforms"].keys()) == {1, 2}
+    w_near = float(np.mean(comp["weights_comp"][:10]))
+    w_far = float(np.mean(comp["weights_comp"][10:]))
+    assert 0.10 <= w_far < w_near <= 0.65
+
+
+def test_temporal_filter_cusum_reset_reduces_wakeup_latency() -> None:
+    """Verify Page's CUSUM reset wakes up a previously parked vehicle in 1 frame on strong coherent motion."""
+    from semantic import temporal_filter
+
+    H, W = 60, 80
+    M = np.zeros((H, W), dtype=bool)
+    inst = np.zeros((H, W), dtype=np.int32)
+    M[10:50, 10:70] = True
+    inst[10:50, 10:70] = 1
+
+    pts2d = np.array([[25.0, 25.0], [35.0, 25.0], [45.0, 25.0], [35.0, 35.0], [45.0, 35.0]], dtype=np.float64)
+    # Strong coherent chi2_2 residuals (d_med = 14.0 > 9.21, all pointing +x)
+    residuals = np.full(5, 14.0, dtype=np.float64)
+    res_vecs = np.tile(np.array([[3.5, 0.2]], dtype=np.float64), (5, 1))
+    # Vehicle was parked for several frames -> saturated negative log-odds prior (-2.20)
+    prior_lo = np.full(5, -2.20, dtype=np.float64)
+
+    base_cfg = {
+        "semantic": {
+            "mode": "motion_comp",
+            "relative_motion": True,
+            "relative_mode": "chi2",
+            "chi2_thresh": 5.991,
+            "vote_erosion": 0,
+            "moving_dilation": 0,
+            "coherence_enabled": True,
+            "log_odds_enabled": True,
+            "cusum_reset": False,
+        }
+    }
+    out_legacy = temporal_filter.filter_dynamic_stateful(
+        M, residuals, base_cfg, pts2d=pts2d, instance_ids=inst, residual_vecs=res_vecs, prior_log_odds=prior_lo
+    )
+    # Without CUSUM reset, l_post = 0.9*(-2.2) + 1.65 = -0.33 < 0.50 -> lags behind as parked!
+    assert not np.any(out_legacy.is_moving)
+
+    cusum_cfg = {"semantic": {**base_cfg["semantic"], "cusum_reset": True}}
+    out_cusum = temporal_filter.filter_dynamic_stateful(
+        M, residuals, cusum_cfg, pts2d=pts2d, instance_ids=inst, residual_vecs=res_vecs, prior_log_odds=prior_lo
+    )
+    # With CUSUM reset, wakes up immediately on frame 1 (l_post = 0.0 + 1.65 > 1.15)
+    assert np.all(out_cusum.is_moving)
+    assert np.all(out_cusum.icp_eligible)
+
+
+def test_refine_obj_reproj_analytic_jacobian_and_stereo_depth_accuracy() -> None:
+    """Verify _obj_reproj_residual_and_jac matches central FD (mono & stereo) and stereo locks Z depth."""
+    K = _camera_K()
+    baseline = 0.54
+    rng = np.random.default_rng(2026)
+
+    # Synthetic rigid vehicle patch at ~18 m
+    pts_prev = np.column_stack(
+        [rng.uniform(-1.0, 1.0, 14), rng.uniform(-0.6, 0.6, 14), rng.uniform(16.0, 20.0, 14)]
+    )
+    theta_obj = np.radians(2.5)
+    T_obj_true = np.eye(4, dtype=np.float64)
+    T_obj_true[:3, :3] = np.array(
+        [[np.cos(theta_obj), 0.0, np.sin(theta_obj)], [0.0, 1.0, 0.0], [-np.sin(theta_obj), 0.0, np.cos(theta_obj)]]
+    )
+    T_obj_true[:3, 3] = np.array([0.25, 0.0, 0.80], dtype=np.float64)
+
+    T_cam = np.eye(4, dtype=np.float64)
+    T_cam[:3, 3] = np.array([0.05, 0.0, -0.75], dtype=np.float64)
+
+    p_world_curr = (pts_prev @ T_obj_true[:3, :3].T) + T_obj_true[:3, 3]
+    p_cam_curr = (p_world_curr @ T_cam[:3, :3].T) + T_cam[:3, 3]
+    pts2d_curr = np.column_stack(
+        [K[0, 0] * (p_cam_curr[:, 0] / p_cam_curr[:, 2]) + K[0, 2],
+         K[1, 1] * (p_cam_curr[:, 1] / p_cam_curr[:, 2]) + K[1, 2]]
+    )
+    u_right_curr = K[0, 0] * ((p_cam_curr[:, 0] - baseline) / p_cam_curr[:, 2]) + K[0, 2]
+
+    # 1) Analytic Jacobian vs central finite differences (stereo mode)
+    centroid = np.mean(pts_prev, axis=0)
+    p_centered = pts_prev - centroid
+    params_test = np.array([0.01, -0.02, 0.005, 0.12, -0.03, 0.35], dtype=np.float64)
+    ur_mask = np.ones(len(pts_prev), dtype=bool)
+    _, J_ana = motion_compensation._obj_reproj_residual_and_jac(
+        params_test, p_centered, centroid, pts2d_curr, T_cam[:3, :3], T_cam[:3, 3], K,
+        ur_mask=ur_mask, ur_obs=u_right_curr, baseline_m=baseline, sqrt_ur_w=np.sqrt(0.7), need_jac=True,
+    )
+    assert J_ana is not None
+    assert J_ana.shape == (3 * len(pts_prev), 6)
+    eps = 1e-6
+    for col in range(6):
+        dp = np.zeros(6, dtype=np.float64)
+        dp[col] = eps
+        r_p, _ = motion_compensation._obj_reproj_residual_and_jac(
+            params_test + dp, p_centered, centroid, pts2d_curr, T_cam[:3, :3], T_cam[:3, 3], K,
+            ur_mask=ur_mask, ur_obs=u_right_curr, baseline_m=baseline, sqrt_ur_w=np.sqrt(0.7), need_jac=False,
+        )
+        r_m, _ = motion_compensation._obj_reproj_residual_and_jac(
+            params_test - dp, p_centered, centroid, pts2d_curr, T_cam[:3, :3], T_cam[:3, 3], K,
+            ur_mask=ur_mask, ur_obs=u_right_curr, baseline_m=baseline, sqrt_ur_w=np.sqrt(0.7), need_jac=False,
+        )
+        fd = (r_p - r_m) / (2.0 * eps)
+        assert np.allclose(J_ana[:, col], fd, atol=1e-4)
+
+    # 2) Stereo refinement recovers exact T_obj from depth-perturbed initialization
+    T_obj_init = T_obj_true.copy()
+    T_obj_init[2, 3] += 0.35  # 35 cm depth bias along viewing ray
+    T_ref_stereo = motion_compensation._refine_obj_reproj_se3(
+        pts_prev, pts2d_curr, T_obj_init, T_cam, K,
+        u_right_curr=u_right_curr, baseline_m=baseline, u_right_weight=0.7,
+    )
+    assert np.allclose(T_ref_stereo[:3, 3], T_obj_true[:3, 3], atol=1e-2)
+    assert np.allclose(T_ref_stereo[:3, :3], T_obj_true[:3, :3], atol=1e-2)
+
+
+def test_icp_symmetric_stereo_inv_var_weights() -> None:
+    """Verify symmetric_stereo_icp=True runs cleanly and recovers rigid SE(3) under depth-dependent noise."""
+    rng = np.random.default_rng(99)
+    pts_prev = np.column_stack(
+        [rng.uniform(-1.0, 1.0, 16), rng.uniform(-0.7, 0.7, 16), rng.uniform(8.0, 22.0, 16)]
+    )
+    theta = np.radians(3.0)
+    R_true = np.array(
+        [[np.cos(theta), 0.0, np.sin(theta)], [0.0, 1.0, 0.0], [-np.sin(theta), 0.0, np.cos(theta)]],
+        dtype=np.float64,
+    )
+    t_true = np.array([0.4, 0.0, -0.5], dtype=np.float64)
+    pts_curr = (pts_prev @ R_true.T) + t_true
+
+    T_est, mean_err, ok = motion_compensation.icp_rigid_se3(
+        pts_prev, pts_curr, max_iters=15, init_matched=True,
+        stereo_inv_var=True, symmetric_stereo_icp=True,
+    )
+    assert ok is True
+    assert mean_err < 1e-3
+    assert np.allclose(T_est[:3, :3], R_true, atol=1e-3)
+    assert np.allclose(T_est[:3, 3], t_true, atol=1e-3)
+
+
+
+

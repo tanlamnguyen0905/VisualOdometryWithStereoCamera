@@ -154,12 +154,15 @@ def extract(
 
         grad_map = compute_gradient_magnitude(gray)
         sal_map = rho(P_dyn=P_dyn, grad=grad_map, cfg=cfg)
+        nms_mode = str(sal_cfg.get("nms_mode", "disk"))
+        eff_nms_radius = int(sal_cfg.get("nms_radius_override", nms_radius))
         keep_idx = saliency_weighted_nms(
             kpts_xy=pts_cand,
             scores=scores_cand,
             saliency_map=sal_map,
             nfeatures=nfeatures,
-            nms_radius=nms_radius,
+            nms_radius=eff_nms_radius,
+            nms_mode=nms_mode,
         )
         if len(keep_idx) == 0:
             return _empty_features(detector_type)

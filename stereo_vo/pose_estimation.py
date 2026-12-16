@@ -199,6 +199,10 @@ def refine_hybrid_ba(
     pts2d_comp: Optional[np.ndarray] = None,
     weights_comp: Optional[np.ndarray] = None,
     f_scale: float = 1.0,
+    u_right_static: Optional[np.ndarray] = None,
+    u_right_comp: Optional[np.ndarray] = None,
+    baseline: float = 0.0,
+    u_right_weight: float = 1.0,
 ) -> Tuple[np.ndarray, np.ndarray, dict[str, float]]:
     """Minimize the 2-view Motion-Only (Pose-Only) Hybrid BA objective `E` via Levenberg-Marquardt.
 
@@ -247,6 +251,36 @@ def refine_hybrid_ba(
 
     fx, fy = float(K[0, 0]), float(K[1, 1])
     cx, cy = float(K[0, 2]), float(K[1, 2])
+    b_stereo = float(baseline)
+    sqrt_ur_scale = float(np.sqrt(np.clip(float(u_right_weight), 1e-4, 10.0)))
+    use_stereo_s = (
+        b_stereo > 1e-6
+        and u_right_static is not None
+        and len(u_right_static) == n_s
+    )
+    if use_stereo_s:
+        ur_s_arr = np.asarray(u_right_static, dtype=np.float64).reshape(-1)
+        ur_s_mask = np.isfinite(ur_s_arr)
+        use_stereo_s = bool(np.any(ur_s_mask))
+        if use_stereo_s:
+            pts3d_s_ur = pts3d_static[ur_s_mask]
+            ur_s_obs = ur_s_arr[ur_s_mask]
+            sqrt_w_s_ur = sqrt_w_s[ur_s_mask, 0] * sqrt_ur_scale
+
+    use_stereo_c = (
+        has_comp
+        and b_stereo > 1e-6
+        and u_right_comp is not None
+        and len(u_right_comp) == len(p3d_c)
+    )
+    if use_stereo_c:
+        ur_c_arr = np.asarray(u_right_comp, dtype=np.float64).reshape(-1)
+        ur_c_mask = np.isfinite(ur_c_arr)
+        use_stereo_c = bool(np.any(ur_c_mask))
+        if use_stereo_c:
+            pts3d_c_ur = p3d_c[ur_c_mask]
+            ur_c_obs = ur_c_arr[ur_c_mask]
+            sqrt_w_c_ur = sqrt_w_c[ur_c_mask, 0] * sqrt_ur_scale
 
     def _project_fast(pts3d: np.ndarray, R: np.ndarray, t: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         X_cam = (pts3d @ R.T) + t.reshape(1, 3)
@@ -255,17 +289,50 @@ def refine_hybrid_ba(
         v = fy * (X_cam[:, 1:2] / z) + cy
         return np.hstack((u, v)), X_cam
 
+    def _project_ur_fast(pts3d: np.ndarray, R: np.ndarray, t: np.ndarray) -> np.ndarray:
+        X_cam = (pts3d @ R.T) + t.reshape(1, 3)
+        z = np.where(np.abs(X_cam[:, 2]) > 1e-6, X_cam[:, 2], 1e-6)
+        return fx * ((X_cam[:, 0] - b_stereo) / z) + cx
+
     def _residual_vector(params: np.ndarray) -> np.ndarray:
         R_p = _rodrigues_to_mat(params[:3])
         tvec_p = params[3:6]
         proj_s, _ = _project_fast(pts3d_static, R_p, tvec_p)
-        res_s = ((proj_s - pts2d_static) * sqrt_w_s).reshape(-1)
-        if not has_comp:
-            return res_s
+        parts = [((proj_s - pts2d_static) * sqrt_w_s).reshape(-1)]
+        if use_stereo_s:
+            ur_pred = _project_ur_fast(pts3d_s_ur, R_p, tvec_p)
+            parts.append((ur_pred - ur_s_obs) * sqrt_w_s_ur)
+        if has_comp:
+            proj_c, _ = _project_fast(p3d_c, R_p, tvec_p)
+            parts.append(((proj_c - p2d_c) * sqrt_w_c).reshape(-1))
+            if use_stereo_c:
+                ur_c_pred = _project_ur_fast(pts3d_c_ur, R_p, tvec_p)
+                parts.append((ur_c_pred - ur_c_obs) * sqrt_w_c_ur)
+        return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
-        proj_c, _ = _project_fast(p3d_c, R_p, tvec_p)
-        res_c = ((proj_c - p2d_c) * sqrt_w_c).reshape(-1)
-        return np.concatenate((res_s, res_c))
+    def _proj_ur_jacobian(
+        pts3d: np.ndarray,
+        R_p: np.ndarray,
+        tvec_p: np.ndarray,
+        dR_dr: np.ndarray,
+        sqrt_w_1d: np.ndarray,
+    ) -> np.ndarray:
+        """Exact analytic M x 6 Jacobian of right-camera horizontal projection `u_R = fx*(X-B)/Z + cx`."""
+        X_cam = (pts3d @ R_p.T) + tvec_p.reshape(1, 3)
+        X_r = X_cam[:, 0] - b_stereo
+        Z = np.where(np.abs(X_cam[:, 2]) > 1e-6, X_cam[:, 2], 1e-6)
+        inv_z = 1.0 / Z
+        inv_z2 = inv_z * inv_z
+        dX_dr = pts3d @ dR_dr[:, 0:3].T
+        dZ_dr = pts3d @ dR_dr[:, 6:9].T
+        fx_iz = fx * inv_z
+        fx_Xr_iz2 = fx * X_r * inv_z2
+        J_ur = np.empty((len(pts3d), 6), dtype=np.float64)
+        J_ur[:, 0:3] = (fx_iz[:, None] * dX_dr - fx_Xr_iz2[:, None] * dZ_dr) * sqrt_w_1d[:, None]
+        J_ur[:, 3] = fx_iz * sqrt_w_1d
+        J_ur[:, 4] = 0.0
+        J_ur[:, 5] = -fx_Xr_iz2 * sqrt_w_1d
+        return J_ur
 
     def _proj_jacobian(
         pts3d: np.ndarray,
@@ -313,11 +380,15 @@ def refine_hybrid_ba(
         if dR_dr.shape == (9, 3):
             dR_dr = dR_dr.T
         J_s, _ = _proj_jacobian(pts3d_static, R_p, tvec_p, dR_dr, sqrt_w_s)
-        if not has_comp:
-            return J_s
-
-        J_c, _ = _proj_jacobian(p3d_c, R_p, tvec_p, dR_dr, sqrt_w_c)
-        return np.vstack((J_s, J_c))
+        blocks = [J_s]
+        if use_stereo_s:
+            blocks.append(_proj_ur_jacobian(pts3d_s_ur, R_p, tvec_p, dR_dr, sqrt_w_s_ur))
+        if has_comp:
+            J_c, _ = _proj_jacobian(p3d_c, R_p, tvec_p, dR_dr, sqrt_w_c)
+            blocks.append(J_c)
+            if use_stereo_c:
+                blocks.append(_proj_ur_jacobian(pts3d_c_ur, R_p, tvec_p, dR_dr, sqrt_w_c_ur))
+        return blocks[0] if len(blocks) == 1 else np.vstack(blocks)
 
     x0 = np.concatenate((np.asarray(rvec_init, dtype=np.float64).reshape(3), np.asarray(tvec_init, dtype=np.float64).reshape(3)))
     sol = least_squares(
@@ -347,6 +418,9 @@ def estimate(
     compensated_weights: Optional[np.ndarray] = None,
     return_details: bool = False,
     refine_ba: bool = True,
+    u_right_obs: Optional[np.ndarray] = None,
+    compensated_u_right: Optional[np.ndarray] = None,
+    baseline: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray] | Tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     """Estimate relative camera pose `(R, t)` via Protected RANSAC Init + Hybrid BA.
 
@@ -515,6 +589,46 @@ def estimate(
     c_p2d = compensated_pts2d if comp_enabled else None
     c_w = compensated_weights if comp_enabled else None
 
+    stereo_ba_on = bool(ransac_cfg.get("stereo_ba", False)) and float(baseline) > 1e-6
+    u_r_thresh = float(ransac_cfg.get("stereo_u_r_thresh_px", 0.0))
+    u_r_weight = float(ransac_cfg.get("stereo_u_r_weight", 1.0))
+    ur_inliers = (
+        np.asarray(u_right_obs, dtype=np.float64).reshape(-1)[inlier_mask].copy()
+        if (stereo_ba_on and u_right_obs is not None and len(u_right_obs) == n)
+        else None
+    )
+    c_ur = (
+        np.asarray(compensated_u_right, dtype=np.float64).reshape(-1).copy()
+        if (stereo_ba_on and comp_enabled and compensated_u_right is not None)
+        else None
+    )
+
+    if stereo_ba_on and u_r_thresh > 0.0:
+        R_g = _rodrigues_to_mat(rvec)
+        t_g = tvec.reshape(1, 3)
+        fx_g, cx_g = float(K[0, 0]), float(K[0, 2])
+        b_g = float(baseline)
+        if ur_inliers is not None:
+            X_s = (p3d[inlier_mask] @ R_g.T) + t_g
+            z_s = X_s[:, 2]
+            ok_s = np.isfinite(ur_inliers) & (z_s > 0.1)
+            if np.any(ok_s):
+                ur_pred_s = fx_g * ((X_s[ok_s, 0] - b_g) / z_s[ok_s]) + cx_g
+                bad_sub = np.abs(ur_pred_s - ur_inliers[ok_s]) > u_r_thresh
+                bad_idx = np.where(ok_s)[0][bad_sub]
+                ur_inliers[bad_idx] = np.nan
+            ur_inliers[z_s <= 0.1] = np.nan
+        if c_ur is not None and c_p3d is not None and len(c_ur) == len(c_p3d):
+            X_c = (np.asarray(c_p3d, dtype=np.float64) @ R_g.T) + t_g
+            z_c = X_c[:, 2]
+            ok_c = np.isfinite(c_ur) & (z_c > 0.1)
+            if np.any(ok_c):
+                ur_pred_c = fx_g * ((X_c[ok_c, 0] - b_g) / z_c[ok_c]) + cx_g
+                bad_sub_c = np.abs(ur_pred_c - c_ur[ok_c]) > u_r_thresh
+                bad_idx_c = np.where(ok_c)[0][bad_sub_c]
+                c_ur[bad_idx_c] = np.nan
+            c_ur[z_c <= 0.1] = np.nan
+
     if refine_ba:
         t_ba_start = time.perf_counter()
         rvec_opt, tvec_opt, ba_diag = refine_hybrid_ba(
@@ -527,6 +641,10 @@ def estimate(
             pts3d_comp=c_p3d,
             pts2d_comp=c_p2d,
             weights_comp=c_w,
+            u_right_static=ur_inliers,
+            u_right_comp=c_ur,
+            baseline=float(baseline) if stereo_ba_on else 0.0,
+            u_right_weight=u_r_weight,
         )
         t_ba_ms = (time.perf_counter() - t_ba_start) * 1000.0
     else:

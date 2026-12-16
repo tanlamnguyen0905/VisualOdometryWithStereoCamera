@@ -105,3 +105,30 @@ def test_unified_package1_package2_flags_locked_in_core_configs() -> None:
     assert m3["motion_comp"]["decouple_icp_gate"] is True
     assert m3["motion_comp"]["prefer_core_icp"] is True
 
+
+STEREO_BA_ABLATION_CONFIGS = [
+    "configs/ablations/m1_stereo_ba.yaml",
+    "configs/ablations/m2_mask_stereo_ba.yaml",
+    "configs/ablations/m2_hard_stereo_ba.yaml",
+    "configs/ablations/m2b_soft_stereo_ba.yaml",
+    "configs/ablations/m3_r5_stereo_ba.yaml",
+    "configs/ablations/m3_r6_stereo_consistent.yaml",
+]
+
+
+@pytest.mark.parametrize("cfg_rel_path", STEREO_BA_ABLATION_CONFIGS)
+def test_stereo_ba_ablation_configs_fair_and_valid(cfg_rel_path: str) -> None:
+    """Verify M1..M3 stereo_ba fair-control configs pass schema checks and lock identical non-semantic vars."""
+    path = Path(cfg_rel_path)
+    assert path.exists(), f"Missing stereo_ba config: {path}"
+    cfg = load_config(path)
+    assert cfg.get("_schema_errors") == [], f"Schema errors in {path}: {cfg.get('_schema_errors')}"
+    assert cfg["seed"] == 42
+    assert cfg["feature"]["type"] == "orb"
+    assert cfg["feature"]["nfeatures"] == 2000
+    assert cfg["matcher"]["ratio"] == pytest.approx(0.75)
+    assert cfg["saliency"]["minmax_norm"] is True
+    assert cfg["saliency"]["nms_mode"] == "grid"
+    assert cfg["ransac"]["stereo_ba"] is True
+
+

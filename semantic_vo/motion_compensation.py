@@ -29,9 +29,15 @@ from __future__ import annotations
 from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
+from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 
 from semantic.segmentation import CITYSCAPES_NAME_TO_ID
+
+try:
+    import cv2
+except ImportError:  # pragma: no cover
+    cv2 = None  # type: ignore[assignment]
 
 DEFAULT_RIGID_CLASSES: tuple[str, ...] = ("car", "truck", "bus")
 
@@ -58,22 +64,45 @@ def get_rigid_class_ids(cfg: Mapping[str, Any]) -> set[int]:
     return ids
 
 
-def _kabsch_se3(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
-    """Solve exact rigid alignment `T in SE(3)` minimizing `sum ||(R @ src_i + t) - dst_i||^2`.
+def _kabsch_se3(
+    src: np.ndarray,
+    dst: np.ndarray,
+    weights: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Solve exact (optionally weighted) rigid alignment `T in SE(3)` minimizing `sum w_i ||(R @ src_i + t) - dst_i||^2`.
 
     Args:
         src: `(M, 3)` float64 source 3D points (`M >= 3`).
         dst: `(M, 3)` float64 matched target 3D points (`M >= 3`).
+        weights: Optional `(M,)` positive float64 per-correspondence weights.
 
     Returns:
         `(4, 4)` float64 proper rigid transformation matrix `T in SE(3)` (`det(R) == +1`).
     """
-    src_mean = np.mean(src, axis=0)
-    dst_mean = np.mean(dst, axis=0)
-    src_c = src - src_mean
-    dst_c = dst - dst_mean
+    if weights is not None and len(weights) == len(src):
+        w = np.asarray(weights, dtype=np.float64).reshape(-1)
+        w = np.where(np.isfinite(w) & (w > 0.0), w, 0.0)
+        w_sum = float(np.sum(w))
+        if w_sum > 1e-12:
+            w = w / w_sum
+            src_mean = np.sum(src * w[:, None], axis=0)
+            dst_mean = np.sum(dst * w[:, None], axis=0)
+            src_c = src - src_mean
+            dst_c = dst - dst_mean
+            H = (src_c * w[:, None]).T @ dst_c
+        else:
+            src_mean = np.mean(src, axis=0)
+            dst_mean = np.mean(dst, axis=0)
+            src_c = src - src_mean
+            dst_c = dst - dst_mean
+            H = src_c.T @ dst_c
+    else:
+        src_mean = np.mean(src, axis=0)
+        dst_mean = np.mean(dst, axis=0)
+        src_c = src - src_mean
+        dst_c = dst - dst_mean
+        H = src_c.T @ dst_c
 
-    H = src_c.T @ dst_c
     U, _, Vt = np.linalg.svd(H)
     R = Vt.T @ U.T
     if np.linalg.det(R) < 0.0:
@@ -93,6 +122,64 @@ def _rotation_angle_deg(R: np.ndarray) -> float:
     return float(np.degrees(np.arccos(cos_val)))
 
 
+def _rotation_tilt_deg(R: np.ndarray) -> float:
+    """Return out-of-plane pitch/roll tilt angle `sqrt(theta_x^2 + theta_z^2)` in degrees.
+
+    In KITTI `cam0` coordinates (`X` right, `Y` down, `Z` forward), planar ground-vehicle
+    steering is pure yaw around `Y`; large `theta_x` (pitch) or `theta_z` (roll) over 0.1 s
+    indicates a spurious ICP lever-arm rotation from stereo depth noise.
+    """
+    cos_val = float(np.clip((np.trace(R) - 1.0) * 0.5, -1.0, 1.0))
+    theta = float(np.arccos(cos_val))
+    if theta < 1e-8:
+        rx = 0.5 * (R[2, 1] - R[1, 2])
+        rz = 0.5 * (R[1, 0] - R[0, 1])
+    else:
+        scale = theta / (2.0 * np.sin(theta))
+        rx = scale * (R[2, 1] - R[1, 2])
+        rz = scale * (R[1, 0] - R[0, 1])
+    return float(np.degrees(np.hypot(rx, rz)))
+
+
+def _stereo_3d_variance(
+    pts3d: np.ndarray,
+    focal_px: float = 718.0,
+    baseline_m: float = 0.54,
+    sigma_d_px: float = 0.70,
+    sigma_u_px: float = 0.50,
+) -> np.ndarray:
+    """Compute isotropic 3-D stereo triangulation variance `2*sigma_xy^2 + sigma_Z^2`."""
+    z = np.maximum(0.5, np.asarray(pts3d[:, 2], dtype=np.float64))
+    f = max(float(focal_px), 1.0)
+    fb = max(f * float(baseline_m), 1.0)
+    sigma_z = (z * z / fb) * float(sigma_d_px)
+    sigma_xy = (z / f) * float(sigma_u_px)
+    return 2.0 * (sigma_xy * sigma_xy) + (sigma_z * sigma_z)
+
+
+def _stereo_inv_var_weights(
+    pts3d: np.ndarray,
+    focal_px: float = 718.0,
+    baseline_m: float = 0.54,
+    sigma_d_px: float = 0.70,
+    sigma_u_px: float = 0.50,
+) -> np.ndarray:
+    """Compute inverse-variance 3-D stereo triangulation weights `w_k = 1 / (2*sigma_xy^2 + sigma_Z^2)`.
+
+    Since stereo depth uncertainty grows as `sigma_Z = (Z^2 / (f * B)) * sigma_d` and lateral
+    uncertainty as `sigma_xy = (Z / f) * sigma_u`, far points on a vehicle receive strongly
+    reduced weight in Weighted Kabsch SVD, preventing depth noise from biasing `R_obj`.
+    """
+    var_3d = _stereo_3d_variance(
+        pts3d,
+        focal_px=focal_px,
+        baseline_m=baseline_m,
+        sigma_d_px=sigma_d_px,
+        sigma_u_px=sigma_u_px,
+    )
+    return 1.0 / np.maximum(var_3d, 1e-6)
+
+
 def icp_rigid_se3(
     src_pts: np.ndarray,
     dst_pts: np.ndarray,
@@ -101,6 +188,13 @@ def icp_rigid_se3(
     max_corr_dist: float = 2.5,
     trim_ratio: float = 0.85,
     init_matched: bool = False,
+    depth_weighted: bool = False,
+    stereo_inv_var: bool = False,
+    symmetric_stereo_icp: bool = False,
+    focal_px: float = 718.0,
+    baseline_m: float = 0.54,
+    sigma_d_px: float = 0.70,
+    sigma_u_px: float = 0.50,
 ) -> tuple[np.ndarray, float, bool]:
     """Estimate rigid 6-DoF transform `T in SE(3)` aligning `src_pts -> dst_pts` via ICP.
 
@@ -122,16 +216,46 @@ def icp_rigid_se3(
     if len(src) < 3 or len(dst) < 3:
         return np.eye(4, dtype=np.float64), float("inf"), False
 
+    src_var: Optional[np.ndarray] = None
+    dst_var: Optional[np.ndarray] = None
+    if stereo_inv_var:
+        src_var = _stereo_3d_variance(
+            src,
+            focal_px=focal_px,
+            baseline_m=baseline_m,
+            sigma_d_px=sigma_d_px,
+            sigma_u_px=sigma_u_px,
+        )
+        if symmetric_stereo_icp:
+            dst_var = _stereo_3d_variance(
+                dst,
+                focal_px=focal_px,
+                baseline_m=baseline_m,
+                sigma_d_px=sigma_d_px,
+                sigma_u_px=sigma_u_px,
+            )
+            if init_matched and len(src) == len(dst):
+                src_weights = 1.0 / np.maximum(src_var + dst_var, 1e-6)
+            else:
+                src_weights = 1.0 / np.maximum(src_var, 1e-6)
+        else:
+            src_weights = 1.0 / np.maximum(src_var, 1e-6)
+    elif depth_weighted:
+        src_weights = 1.0 / np.maximum(1.0, src[:, 2] ** 2)
+    else:
+        src_weights = None
+
     T_total = np.eye(4, dtype=np.float64)
     if init_matched and len(src) == len(dst):
         # Robust trimmed Kabsch initialization on tracked 1-to-1 correspondences
-        T_init = _kabsch_se3(src, dst)
+        T_init = _kabsch_se3(src, dst, weights=src_weights)
         pred_init = (src @ T_init[:3, :3].T) + T_init[:3, 3]
         errs_init = np.linalg.norm(pred_init - dst, axis=1)
         if len(src) >= 5:
             keep_n = max(3, int(np.ceil(trim_ratio * len(src))))
             order = np.argsort(errs_init)[:keep_n]
-            T_init = _kabsch_se3(src[order], dst[order])
+            w_ord = src_weights[order] if src_weights is not None else None
+            T_init = _kabsch_se3(src[order], dst[order], weights=w_ord)
             pred_init = (src @ T_init[:3, :3].T) + T_init[:3, 3]
             errs_init = np.linalg.norm(pred_init - dst, axis=1)
         T_total = T_init
@@ -152,6 +276,10 @@ def icp_rigid_se3(
             sel_src = cur_src[order]
             sel_dst = dst[indices[order]]
             sel_dists = dists[order]
+            if src_var is not None and dst_var is not None:
+                sel_w = 1.0 / np.maximum(src_var[order] + dst_var[indices[order]], 1e-6)
+            else:
+                sel_w = src_weights[order] if src_weights is not None else None
         else:
             v_idx = np.where(valid)[0]
             if len(v_idx) >= 5 and trim_ratio < 1.0:
@@ -160,8 +288,12 @@ def icp_rigid_se3(
             sel_src = cur_src[v_idx]
             sel_dst = dst[indices[v_idx]]
             sel_dists = dists[v_idx]
+            if src_var is not None and dst_var is not None:
+                sel_w = 1.0 / np.maximum(src_var[v_idx] + dst_var[indices[v_idx]], 1e-6)
+            else:
+                sel_w = src_weights[v_idx] if src_weights is not None else None
 
-        dT = _kabsch_se3(sel_src, sel_dst)
+        dT = _kabsch_se3(sel_src, sel_dst, weights=sel_w)
         T_total = dT @ T_total
         cur_src = (src @ T_total[:3, :3].T) + T_total[:3, 3]
 
@@ -178,7 +310,10 @@ def estimate(
     pts3d_clusters_curr: Mapping[int, np.ndarray],
     cfg: Mapping[str, Any],
     init_matched: bool = False,
-) -> dict[int, np.ndarray]:
+    return_stats: bool = False,
+    focal_px: float = 718.0,
+    baseline_m: float = 0.54,
+) -> dict[int, np.ndarray] | tuple[dict[int, np.ndarray], dict[int, dict[str, float]]]:
     """Estimate per-instance 6-DoF rigid transforms `T_obj in SE(3)` via ICP.
 
     Args:
@@ -196,18 +331,25 @@ def estimate(
     """
     mc = _motion_comp_cfg(cfg)
     if not bool(mc.get("enabled", True)):
-        return {}
+        return ({}, {}) if return_stats else {}
 
     icp_iters = int(mc.get("icp_iters", 15))
     min_pts = int(mc.get("min_cluster_points", 4))
     max_corr_dist = float(mc.get("max_corr_dist", 2.5))
     max_trans = float(mc.get("max_obj_translation_m", 4.0))
     max_rot_deg = float(mc.get("max_obj_rotation_deg", 35.0))
+    max_tilt_deg = float(mc.get("max_obj_tilt_deg", 0.0))
     decouple_gate = bool(mc.get("decouple_icp_gate", False))
     max_icp_rmse = float(mc.get("max_icp_rmse_m", 0.55 if decouple_gate else float("inf")))
     min_trans = float(mc.get("min_obj_translation_m", 0.08 if decouple_gate else 0.0))
+    depth_weighted = bool(mc.get("depth_weighted_icp", False))
+    stereo_inv_var = bool(mc.get("stereo_inv_var_icp", False))
+    symmetric_stereo_icp = bool(mc.get("symmetric_stereo_icp", False))
+    sigma_d_px = float(mc.get("stereo_sigma_d_px", 0.70))
+    sigma_u_px = float(mc.get("stereo_sigma_u_px", 0.50))
 
     transforms: dict[int, np.ndarray] = {}
+    stats: dict[int, dict[str, float]] = {}
     for obj_id, prev_pts in pts3d_clusters_prev.items():
         if obj_id not in pts3d_clusters_curr:
             continue
@@ -222,17 +364,212 @@ def estimate(
             max_iters=icp_iters,
             max_corr_dist=max_corr_dist,
             init_matched=init_matched,
+            depth_weighted=depth_weighted,
+            stereo_inv_var=stereo_inv_var,
+            symmetric_stereo_icp=symmetric_stereo_icp,
+            focal_px=focal_px,
+            baseline_m=baseline_m,
+            sigma_d_px=sigma_d_px,
+            sigma_u_px=sigma_u_px,
         )
         if not ok or not np.isfinite(mean_err) or mean_err > max_icp_rmse:
             continue
 
-        # Physical plausibility gate (reject diverged ICP or sub-noise static jitter)
+        # Physical plausibility gate (reject diverged ICP, unphysical tilt, or sub-noise static jitter)
         trans_norm = float(np.linalg.norm(T_obj[:3, 3]))
         rot_deg = _rotation_angle_deg(T_obj[:3, :3])
-        if min_trans <= trans_norm <= max_trans and rot_deg <= max_rot_deg:
+        tilt_ok = (max_tilt_deg <= 0.0) or (_rotation_tilt_deg(T_obj[:3, :3]) <= max_tilt_deg)
+        if min_trans <= trans_norm <= max_trans and rot_deg <= max_rot_deg and tilt_ok:
             transforms[int(obj_id)] = T_obj
+            stats[int(obj_id)] = {
+                "mean_err": float(mean_err),
+                "n_fit": float(len(p_prev)),
+                "z_med": float(np.median(p_prev[:, 2])),
+            }
 
-    return transforms
+    return (transforms, stats) if return_stats else transforms
+
+
+def _rodrigues_mat(rvec: np.ndarray) -> np.ndarray:
+    """Convert 3-D axis-angle vector to (3, 3) rotation matrix."""
+    theta = float(np.linalg.norm(rvec))
+    if theta < 1e-10:
+        rx, ry, rz = float(rvec[0]), float(rvec[1]), float(rvec[2])
+        return np.array(
+            [[1.0, -rz, ry], [rz, 1.0, -rx], [-ry, rx, 1.0]],
+            dtype=np.float64,
+        )
+    k = rvec / theta
+    kx, ky, kz = float(k[0]), float(k[1]), float(k[2])
+    K_skew = np.array([[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]], dtype=np.float64)
+    return np.eye(3, dtype=np.float64) + np.sin(theta) * K_skew + (1.0 - np.cos(theta)) * (K_skew @ K_skew)
+
+
+def _obj_reproj_residual_and_jac(
+    params: np.ndarray,
+    p_centered: np.ndarray,
+    centroid: np.ndarray,
+    pts2d_curr: np.ndarray,
+    R_cam: np.ndarray,
+    t_cam: np.ndarray,
+    K: np.ndarray,
+    ur_mask: Optional[np.ndarray] = None,
+    ur_obs: Optional[np.ndarray] = None,
+    baseline_m: float = 0.0,
+    sqrt_ur_w: float = 1.0,
+    need_jac: bool = False,
+) -> tuple[np.ndarray, Optional[np.ndarray]]:
+    """Compute pixel-space residual (uL, vL [, uR]) and optional analytic Jacobian for object SE(3) refinement."""
+    fx, fy = float(K[0, 0]), float(K[1, 1])
+    cx, cy = float(K[0, 2]), float(K[1, 2])
+    rvec = params[:3]
+    dt = params[3:6]
+
+    if need_jac and cv2 is not None:
+        dR, dR_dr = cv2.Rodrigues(rvec)
+        dR = dR.astype(np.float64)
+        if dR_dr.shape == (9, 3):
+            dR_dr = dR_dr.T
+    else:
+        dR = _rodrigues_mat(rvec)
+        dR_dr = None
+
+    p_warped = (p_centered @ dR.T) + centroid + dt
+    p_cam = (p_warped @ R_cam.T) + t_cam
+    raw_z = p_cam[:, 2]
+    z = np.where(raw_z > 0.1, raw_z, 0.1)
+    inv_z = 1.0 / z
+    u = fx * (p_cam[:, 0] * inv_z) + cx
+    v = fy * (p_cam[:, 1] * inv_z) + cy
+    res_lv = np.column_stack((u - pts2d_curr[:, 0], v - pts2d_curr[:, 1])).reshape(-1)
+
+    use_stereo = (
+        baseline_m > 1e-6
+        and ur_mask is not None
+        and ur_obs is not None
+        and bool(np.any(ur_mask))
+    )
+    if use_stereo:
+        X_ur = p_cam[ur_mask, 0] - float(baseline_m)
+        inv_z_ur = inv_z[ur_mask]
+        u_r = fx * (X_ur * inv_z_ur) + cx
+        res_ur = (u_r - ur_obs) * sqrt_ur_w
+        res = np.concatenate((res_lv, res_ur))
+    else:
+        res = res_lv
+
+    if not need_jac or dR_dr is None:
+        return res, None
+
+    n = len(p_centered)
+    inv_z2 = inv_z * inv_z
+    dz_active = (raw_z > 0.1).astype(np.float64)
+
+    dwx_dr = p_centered @ dR_dr[:, 0:3].T
+    dwy_dr = p_centered @ dR_dr[:, 3:6].T
+    dwz_dr = p_centered @ dR_dr[:, 6:9].T
+
+    dX_dr = R_cam[0, 0] * dwx_dr + R_cam[0, 1] * dwy_dr + R_cam[0, 2] * dwz_dr
+    dY_dr = R_cam[1, 0] * dwx_dr + R_cam[1, 1] * dwy_dr + R_cam[1, 2] * dwz_dr
+    dZ_dr = (R_cam[2, 0] * dwx_dr + R_cam[2, 1] * dwy_dr + R_cam[2, 2] * dwz_dr) * dz_active[:, None]
+
+    dX_dt = np.broadcast_to(R_cam[0, :], (n, 3))
+    dY_dt = np.broadcast_to(R_cam[1, :], (n, 3))
+    dZ_dt = np.broadcast_to(R_cam[2, :], (n, 3)) * dz_active[:, None]
+
+    fx_iz = fx * inv_z
+    fy_iz = fy * inv_z
+    fx_X_iz2 = fx * p_cam[:, 0] * inv_z2
+    fy_Y_iz2 = fy * p_cam[:, 1] * inv_z2
+
+    J_lv = np.empty((2 * n, 6), dtype=np.float64)
+    J_lv[0::2, 0:3] = fx_iz[:, None] * dX_dr - fx_X_iz2[:, None] * dZ_dr
+    J_lv[0::2, 3:6] = fx_iz[:, None] * dX_dt - fx_X_iz2[:, None] * dZ_dt
+    J_lv[1::2, 0:3] = fy_iz[:, None] * dY_dr - fy_Y_iz2[:, None] * dZ_dr
+    J_lv[1::2, 3:6] = fy_iz[:, None] * dY_dt - fy_Y_iz2[:, None] * dZ_dt
+
+    if not use_stereo:
+        return res, J_lv
+
+    fx_iz_ur = fx_iz[ur_mask]
+    fx_Xr_iz2 = fx * (p_cam[ur_mask, 0] - float(baseline_m)) * inv_z2[ur_mask]
+    J_ur = np.empty((int(np.sum(ur_mask)), 6), dtype=np.float64)
+    J_ur[:, 0:3] = (fx_iz_ur[:, None] * dX_dr[ur_mask] - fx_Xr_iz2[:, None] * dZ_dr[ur_mask]) * sqrt_ur_w
+    J_ur[:, 3:6] = (fx_iz_ur[:, None] * dX_dt[ur_mask] - fx_Xr_iz2[:, None] * dZ_dt[ur_mask]) * sqrt_ur_w
+    return res, np.vstack((J_lv, J_ur))
+
+
+def _refine_obj_reproj_se3(
+    pts3d_prev: np.ndarray,
+    pts2d_curr: np.ndarray,
+    T_obj_init: np.ndarray,
+    T_curr_from_t1: np.ndarray,
+    K: np.ndarray,
+    max_nfev: int = 15,
+    u_right_curr: Optional[np.ndarray] = None,
+    baseline_m: float = 0.0,
+    u_right_weight: float = 1.0,
+) -> np.ndarray:
+    """Refine rigid object transform `T_obj` in pixel space via Huber 3D-to-2D (or stereo) least squares."""
+    p_init = warp_to_pseudo_static(pts3d_prev, T_obj_init)
+    R_cam = T_curr_from_t1[:3, :3]
+    t_cam = T_curr_from_t1[:3, 3]
+    centroid = np.mean(p_init, axis=0)
+    p_centered = p_init - centroid
+
+    ur_mask: Optional[np.ndarray] = None
+    ur_obs: Optional[np.ndarray] = None
+    b_val = float(baseline_m)
+    sqrt_ur_w = float(np.sqrt(np.clip(float(u_right_weight), 1e-4, 10.0)))
+    if b_val > 1e-6 and u_right_curr is not None and len(u_right_curr) == len(pts3d_prev):
+        ur_arr = np.asarray(u_right_curr, dtype=np.float64).reshape(-1)
+        m_fin = np.isfinite(ur_arr)
+        if np.any(m_fin):
+            ur_mask = m_fin
+            ur_obs = ur_arr[m_fin]
+
+    def _res(params: np.ndarray) -> np.ndarray:
+        r_vec, _ = _obj_reproj_residual_and_jac(
+            params, p_centered, centroid, pts2d_curr, R_cam, t_cam, K,
+            ur_mask=ur_mask, ur_obs=ur_obs, baseline_m=b_val, sqrt_ur_w=sqrt_ur_w, need_jac=False,
+        )
+        return r_vec
+
+    def _jac(params: np.ndarray) -> np.ndarray:
+        _, J_mat = _obj_reproj_residual_and_jac(
+            params, p_centered, centroid, pts2d_curr, R_cam, t_cam, K,
+            ur_mask=ur_mask, ur_obs=ur_obs, baseline_m=b_val, sqrt_ur_w=sqrt_ur_w, need_jac=True,
+        )
+        assert J_mat is not None
+        return J_mat
+
+    res0 = _res(np.zeros(6, dtype=np.float64))
+    cost0 = float(np.sum(res0 ** 2))
+    try:
+        sol = least_squares(
+            _res,
+            np.zeros(6, dtype=np.float64),
+            jac=_jac if cv2 is not None else "2-point",
+            method="trf",
+            loss="huber",
+            f_scale=1.5,
+            max_nfev=max_nfev,
+        )
+    except Exception:
+        return T_obj_init
+
+    if not sol.success and sol.nfev <= 1:
+        return T_obj_init
+    res1 = _res(sol.x)
+    if float(np.sum(res1 ** 2)) > cost0 * 1.05:
+        return T_obj_init
+
+    dR = _rodrigues_mat(sol.x[:3])
+    dt = sol.x[3:6]
+    T_delta = np.eye(4, dtype=np.float64)
+    T_delta[:3, :3] = dR
+    T_delta[:3, 3] = centroid + dt - dR @ centroid
+    return T_delta @ T_obj_init
 
 
 def warp_to_pseudo_static(pts3d_prev: np.ndarray, T_obj: np.ndarray) -> np.ndarray:
@@ -336,6 +673,9 @@ def compensate_rigid_objects(
     base_weights: Optional[np.ndarray] = None,
     icp_eligible: Optional[np.ndarray] = None,
     core_mask_kpts: Optional[np.ndarray] = None,
+    K: Optional[np.ndarray] = None,
+    baseline_m: float = 0.54,
+    m_u_right_curr: Optional[np.ndarray] = None,
 ) -> dict[str, Any]:
     """Build per-instance ICP-compensated pseudo-static constraints for Hybrid BA.
 
@@ -365,6 +705,7 @@ def compensate_rigid_objects(
         "pts2d_comp": np.empty((0, 2), dtype=np.float64),
         "weights_comp": np.empty((0,), dtype=np.float64),
         "comp_mask": np.zeros(n, dtype=bool),
+        "comp_indices": np.empty((0,), dtype=np.int64),
         "transforms": {},
     }
     mc = _motion_comp_cfg(cfg)
@@ -411,29 +752,116 @@ def compensate_rigid_objects(
     if not clusters_prev:
         return empty_out
 
-    transforms = estimate(clusters_prev, clusters_curr_in_t1, cfg, init_matched=True)
+    focal_px = float(K[0, 0]) if K is not None else 718.0
+    transforms, stats = estimate(
+        clusters_prev,
+        clusters_curr_in_t1,
+        cfg,
+        init_matched=True,
+        return_stats=True,
+        focal_px=focal_px,
+        baseline_m=float(baseline_m),
+    )
     if not transforms:
         return empty_out
 
     comp_pts3d_list: list[np.ndarray] = []
     comp_pts2d_list: list[np.ndarray] = []
     comp_w_list: list[np.ndarray] = []
+    comp_idx_list: list[np.ndarray] = []
     comp_mask = np.zeros(n, dtype=bool)
     comp_weight_floor = float(mc.get("compensated_weight", 0.65))
+    quality_weighted = bool(mc.get("quality_weighted_comp", False))
+    cov_weighted = bool(mc.get("cov_weighted_comp", False))
+    comp_weight_min = float(mc.get("comp_weight_min", 0.25))
+    comp_sigma_icp = float(mc.get("comp_sigma_icp_m", 0.25))
+    comp_z_ref = float(mc.get("comp_z_ref_m", 20.0))
+    comp_n_ref = float(mc.get("comp_n_ref", 8.0))
+    max_icp_rmse = float(mc.get("max_icp_rmse_m", 0.55 if decouple_gate else 0.55))
+    reproj_gate_px = float(mc.get("comp_reproj_gate_px", 0.0))
+    refine_obj_reproj = bool(mc.get("refine_obj_reproj", False))
+    refine_obj_stereo = bool(mc.get("refine_obj_stereo", False))
+    u_r_weight = float(cfg.get("ransac", {}).get("stereo_u_r_weight", 1.0)) if isinstance(cfg, Mapping) else 1.0
+    max_trans = float(mc.get("max_obj_translation_m", 4.0))
+    max_rot_deg = float(mc.get("max_obj_rotation_deg", 35.0))
+    max_tilt_deg = float(mc.get("max_obj_tilt_deg", 0.0))
+    min_trans = float(mc.get("min_obj_translation_m", 0.08 if decouple_gate else 0.0))
+
+    T_curr_from_t1: Optional[np.ndarray] = None
+    K_mat: Optional[np.ndarray] = None
+    if (reproj_gate_px > 0.0 or refine_obj_reproj) and K is not None:
+        T_curr_from_t1 = np.linalg.inv(T_rel)
+        K_mat = np.asarray(K, dtype=np.float64).reshape(3, 3)
 
     for uid, T_obj in transforms.items():
         sel = cand & (instance_ids_kpts == uid)
         if not np.any(sel):
             continue
-        warped = warp_to_pseudo_static(m_pts3d_prev[sel], T_obj)
+        sel_idx = np.where(sel)[0]
+        if refine_obj_reproj and T_curr_from_t1 is not None and K_mat is not None and len(sel_idx) >= min_pts:
+            ur_sub = (
+                m_u_right_curr[sel_idx]
+                if (refine_obj_stereo and m_u_right_curr is not None and len(m_u_right_curr) == n)
+                else None
+            )
+            T_ref = _refine_obj_reproj_se3(
+                m_pts3d_prev[sel_idx],
+                m_pts2d_curr[sel_idx],
+                T_obj,
+                T_curr_from_t1,
+                K_mat,
+                u_right_curr=ur_sub,
+                baseline_m=float(baseline_m) if ur_sub is not None else 0.0,
+                u_right_weight=u_r_weight,
+            )
+            t_norm = float(np.linalg.norm(T_ref[:3, 3]))
+            r_deg = _rotation_angle_deg(T_ref[:3, :3])
+            tilt_ok = (max_tilt_deg <= 0.0) or (_rotation_tilt_deg(T_ref[:3, :3]) <= max_tilt_deg)
+            if min_trans <= t_norm <= max_trans and r_deg <= max_rot_deg and tilt_ok:
+                T_obj = T_ref
+                transforms[uid] = T_ref
+        warped = warp_to_pseudo_static(m_pts3d_prev[sel_idx], T_obj)
+        pts2d_sub = m_pts2d_curr[sel_idx]
+
+        if reproj_gate_px > 0.0 and T_curr_from_t1 is not None and K_mat is not None:
+            pts_cam_t = (warped @ T_curr_from_t1[:3, :3].T) + T_curr_from_t1[:3, 3]
+            z_t = pts_cam_t[:, 2]
+            valid_z = z_t > 0.1
+            reproj_ok = np.zeros(len(sel_idx), dtype=bool)
+            if np.any(valid_z):
+                u_t = K_mat[0, 0] * (pts_cam_t[valid_z, 0] / z_t[valid_z]) + K_mat[0, 2]
+                v_t = K_mat[1, 1] * (pts_cam_t[valid_z, 1] / z_t[valid_z]) + K_mat[1, 2]
+                err_px = np.hypot(u_t - pts2d_sub[valid_z, 0], v_t - pts2d_sub[valid_z, 1])
+                reproj_ok[valid_z] = err_px <= reproj_gate_px
+            if int(np.sum(reproj_ok)) < min_pts:
+                continue
+            sel_idx = sel_idx[reproj_ok]
+            warped = warped[reproj_ok]
+            pts2d_sub = pts2d_sub[reproj_ok]
+
         comp_pts3d_list.append(warped)
-        comp_pts2d_list.append(m_pts2d_curr[sel])
-        if base_weights is not None and len(base_weights) == n:
-            w_sub = np.maximum(base_weights[sel], comp_weight_floor)
+        comp_pts2d_list.append(pts2d_sub)
+        if cov_weighted and uid in stats:
+            st = stats[uid]
+            icp_term = (st["mean_err"] / max(comp_sigma_icp, 1e-6)) ** 2
+            z_term = (st["z_med"] / max(comp_z_ref, 1e-6)) ** 2
+            q_n = float(min(1.0, st["n_fit"] / max(comp_n_ref, 1.0)))
+            w_raw = comp_weight_floor * (1.0 / (1.0 + icp_term + z_term)) * q_n
+            w_obj = float(np.clip(w_raw, comp_weight_min, comp_weight_floor))
+            w_sub = np.full(len(sel_idx), w_obj, dtype=np.float64)
+        elif quality_weighted and uid in stats:
+            st = stats[uid]
+            q_err = float(np.clip(1.0 - st["mean_err"] / max(max_icp_rmse, 1e-6), 0.0, 1.0))
+            q_n = float(min(1.0, st["n_fit"] / 10.0))
+            w_obj = comp_weight_min + (comp_weight_floor - comp_weight_min) * q_err * q_n
+            w_sub = np.full(len(sel_idx), w_obj, dtype=np.float64)
+        elif base_weights is not None and len(base_weights) == n:
+            w_sub = np.maximum(base_weights[sel_idx], comp_weight_floor)
         else:
-            w_sub = np.full(int(np.sum(sel)), comp_weight_floor, dtype=np.float64)
+            w_sub = np.full(len(sel_idx), comp_weight_floor, dtype=np.float64)
         comp_w_list.append(w_sub)
-        comp_mask |= sel
+        comp_idx_list.append(sel_idx.astype(np.int64))
+        comp_mask[sel_idx] = True
 
     if not comp_pts3d_list:
         return empty_out
@@ -443,5 +871,6 @@ def compensate_rigid_objects(
         "pts2d_comp": np.vstack(comp_pts2d_list),
         "weights_comp": np.concatenate(comp_w_list),
         "comp_mask": comp_mask,
+        "comp_indices": np.concatenate(comp_idx_list),
         "transforms": transforms,
     }

@@ -637,6 +637,7 @@ def filter_dynamic_stateful(
     lo_max = float(sem.get("log_odds_max", 2.40))
     lo_mov_thresh = float(sem.get("log_odds_mov_thresh", 0.50))
     lo_icp_thresh = float(sem.get("log_odds_icp_thresh", 1.15))
+    cusum_reset = bool(sem.get("cusum_reset", False))
 
     if rel_enabled and rel_mode == "chi2":
         tau_motion = float(sem.get("chi2_thresh", 9.210))
@@ -742,6 +743,14 @@ def filter_dynamic_stateful(
                                 h_vals = h_all[np.isfinite(h_all) & (np.abs(h_all) > 1e-6)]
                             if len(h_vals) >= 2:
                                 l_prior = lo_decay * float(np.median(h_vals))
+
+                        if cusum_reset and l_prior < 0.0:
+                            if is_strong:
+                                # Page's CUSUM asymmetric reset: immediate wake-up on 99%-conf coherent motion
+                                l_prior = 0.0
+                            elif geom_moving and coherence_enabled and kappa_j >= kappa_high:
+                                # Half-damped negative well for coherent slow-starting / cross-traffic vehicles
+                                l_prior = 0.5 * l_prior
 
                         if is_strong:
                             delta_l = 1.65
